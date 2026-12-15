@@ -1,0 +1,15 @@
+# Example Linux configuration. Save as rupokar.toml beside the executable.
+# Relative paths are resolved from this configuration file. Adjust them to your installation.
+models = ["models"]
+recipes = "recipes"
+output = "output"
+
+[engines]
+# Enable the backend binaries you have installed.
+cuda = "engine/cuda/sd-cli"
+# vulkan = "engine/vulkan/sd-cli"
+# cpu = "engine/cpu/sd-cli"
+
+[servers]
+cuda = "engine/cuda/sd-server"
+# vulkan = "engine/vulkan/sd-server"

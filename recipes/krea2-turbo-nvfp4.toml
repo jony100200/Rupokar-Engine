@@ -1,0 +1,76 @@
+name = "Krea 2 Turbo (NVFP4)"
+roles = ["quality"]
+# A flow model: its largest sigma is 1.0.
+sigma_max = 1.0
+
+# Each file is an exact path under a model folder, or patterns tried in order
+# (`*` within a folder name, `**` across folders), so a moved file is still found.
+[files]
+diffusion-model = [
+    "diffusion_models/Flux/krea2_turbo_nvfp4.safetensors",
+    "**/krea2_turbo_nvfp4.safetensors",
+    "**/krea*2*turbo*nvfp4*.safetensors",
+]
+llm = [
+    "clip/Qwen3VL-4B-Instruct-abliterated-Q8_0.gguf",
+    "**/Qwen3VL-4B-Instruct*Q8_0.gguf",
+]
+vae = [
+    "vae/wanvideo/Wan2_1_VAE_bf16.safetensors",
+    "**/Wan2_1_VAE_bf16.safetensors",
+    "**/Wan2*1*VAE*bf16*.safetensors",
+]
+
+[generate]
+steps = 8
+cfg_scale = 1.0
+sampler = "euler"
+width = 768
+height = 768
+flash_attention = true
+
+# warm_s = sampling time of the second image. vram_gb = rise over the idle card.
+# ram_gb = free system RAM the run needs (approximate).
+
+# Needs the NVFP4 loader patch. Unpatched stable-diffusion.cpp aborts on this file.
+[[measured]]
+date = "2026-11-10"
+card = "RTX 4060 Ti 16 GB"
+gpu_match = "RTX 4060 Ti"
+backend = "cuda"
+engine = "stable-diffusion.cpp a3c49b13 + Rupokar patches"
+budget_gb = 16
+warm_s = 12.6
+vram_gb = 13.2
+ram_gb = 11.0
+label = "Supported"
+
+# 6 GB budget, 17 GB of RAM free. NVFP4 cannot be mapped, so the model is copied to RAM
+# (peak engine working set 8.3 GB). 1024 x 1024: 31.1 s.
+[[measured]]
+date = "2026-11-10"
+card = "RTX 4060 Ti 16 GB"
+gpu_match = "RTX 4060 Ti"
+backend = "cuda"
+engine = "stable-diffusion.cpp a3c49b13 + Rupokar patches 0001-0007"
+budget_gb = 6
+warm_s = 24.7
+vram_gb = 6.4
+ram_gb = 17.0
+label = "Supported"
+engine_args = ["--mmap"]
+
+# With 9.4 GB of RAM free the copy does not fit and the model is read from disk each step.
+# Use krea2-turbo-q5 on such a machine (58.5 s).
+[[measured]]
+date = "2026-11-10"
+card = "RTX 4060 Ti 16 GB"
+gpu_match = "RTX 4060 Ti"
+backend = "cuda"
+engine = "stable-diffusion.cpp a3c49b13 + Rupokar patches 0001-0007"
+budget_gb = 6
+warm_s = 102.1
+vram_gb = 6.9
+ram_gb = 9.4
+label = "Not practical"
+engine_args = ["--mmap"]

@@ -1,0 +1,56 @@
+name = "MiniMax H3 Ref2VA (Q4_K_M), video with sound"
+roles = ["video"]
+# Text to video+audio, and reference pictures (<Picture N> in the prompt) to video.
+tasks = ["t2v", "ref2v"]
+# A flow model; the engine applies H3's video shift 12 / audio shift 3 itself.
+sigma_max = 1.0
+
+# Each file is an exact path under a model folder, or patterns tried in order
+# (`*` within a folder name, `**` across folders), so a moved file is still found.
+[files]
+diffusion-model = [
+    "unet/minimax_h3_ref2va_pruned-Q4_K_M.gguf",
+    "**/minimax_h3_ref2va_pruned-Q4_K_M.gguf",
+]
+# Molmo2-8B H3 encoder (sd.cpp 4231eb08): fits on the card beside the DiT and keeps engine RAM low.
+llm = [
+    "text_encoders/Molmo2-8B-H3Encoder-Ojon-Q6_K.gguf",
+    "**/Molmo2-8B-H3Encoder-Ojon-Q6_K.gguf",
+]
+vae = [
+    "vae/MiniMax/minimax_h3_video_vae_int8_convrot.safetensors",
+    "**/minimax_h3_video_vae_int8_convrot.safetensors",
+    "**/minimax_h3_video_vae*.safetensors",
+]
+audio-vae = [
+    "vae/MiniMax/minimax_h3_audio_vae_fp32.safetensors",
+    "**/minimax_h3_audio_vae_fp32.safetensors",
+]
+
+# 8 euler steps at cfg 1 (distilled H3 settings); a clip is
+# 56 frames at 24 fps (2.3 s, frames snap to the 17k + 5 grid).
+[generate]
+steps = 8
+cfg_scale = 1.0
+sampler = "euler"
+width = 864
+height = 480
+frames = 56
+fps = 24
+
+# 864 x 480 x 56 frames, 8 steps: `rupokar bench` 2026-11-19 13:17 (seed 28041987, sailboat prompt),
+# 19.5 s/step, warm sampling 156.3 s, 320.4 s generate (97 s first weight read from disk),
+# VRAM rise 15.1 GB, engine peak RAM 15.9 GB (17.9 GB commit; mostly the mapped 32B encoder).
+# Flash attention through ggml is slower on the B60 (no 8x16 coopmat path there), so it is off.
+[[measured]]
+date = "2026-11-19"
+card = "Arc Pro B60 24 GB"
+gpu_match = "Arc"
+backend = "vulkan"
+engine = "stable-diffusion.cpp ks/h3-video-native ab27f74e"
+budget_gb = 18
+warm_s = 156.3
+vram_gb = 15.1
+ram_gb = 15.9
+label = "Supported"
+engine_args = ["--backend", "te=cpu", "--mmap", "--vae-tiling", "--flash-attn", "diffusion=off"]

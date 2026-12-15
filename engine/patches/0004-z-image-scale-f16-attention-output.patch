@@ -1,0 +1,52 @@
+z-image : scale the attention output projection for F16 weights too
+
+The attention out projection was only scaled by 1/16 for k-quant weights.
+GGUFs that keep the refiner blocks in F16 (z-image-turbo-q5_k_m: 4 such
+tensors) ran that matmul unscaled in half precision, overflowed, and decoded
+to a pure white image with exit 0.
+Measured on CUDA, 768x768, 8 steps: before every pixel 255; after a correct
+image. W4A8 and Anima outputs are pixel-identical to before.
+
+
+
+diff --git a/src/model/common/ggml_block.hpp b/src/model/common/ggml_block.hpp
+index eb437e5d..2c22a57f 100644
+--- a/src/model/common/ggml_block.hpp
++++ b/src/model/common/ggml_block.hpp
+@@ -229,6 +229,14 @@ public:
+         return it != params.end() && it->second != nullptr && ggml_is_quantized(it->second->type);
+     }
+ 
++    // True when a GPU backend may run this matmul in half precision: k-quants are
++    // dequantized to F16 there, and F16 weights are multiplied as F16.
++    bool has_half_precision_weight() const {
++        auto it = params.find("weight");
++        return it != params.end() && it->second != nullptr &&
++               (ggml_is_quantized(it->second->type) || it->second->type == GGML_TYPE_F16);
++    }
++
+     ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) override {
+         const bool force_prec_f32 = ggml_ext_force_prec_f32(ctx, this->force_prec_f32, precision_flags);
+         ggml_tensor* w            = params["weight"];
+diff --git a/src/model/diffusion/z_image.hpp b/src/model/diffusion/z_image.hpp
+index 43df4d34..9f08080b 100644
+--- a/src/model/diffusion/z_image.hpp
++++ b/src/model/diffusion/z_image.hpp
+@@ -170,7 +170,7 @@ namespace ZImage {
+             int64_t N       = x->ne[2];
+             auto out_proj   = std::dynamic_pointer_cast<Linear>(blocks[split_qkv ? "to_out.0" : "out"]);
+ 
+-            if (out_proj->has_quantized_weight()) {
++            if (out_proj->has_half_precision_weight()) {
+                 out_proj->set_scale(1.f / 16.f);
+             }
+ 
+@@ -444,7 +444,7 @@ namespace ZImage {
+             auto to_v     = std::dynamic_pointer_cast<Linear>(blocks["attention.to_v"]);
+             auto out_proj = std::dynamic_pointer_cast<Linear>(blocks["attention.to_out.0"]);
+ 
+-            if (out_proj->has_quantized_weight()) {
++            if (out_proj->has_half_precision_weight()) {
+                 out_proj->set_scale(1.f / 16.f);
+             }
+ 

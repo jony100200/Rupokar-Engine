@@ -1,0 +1,35 @@
+name = "MiniMax H3 FL2VA (W4A8), first/last frame to video with sound"
+roles = ["video"]
+# Text to video+audio, a first frame (i2v), or first and last frames (flf2v).
+tasks = ["t2v", "i2v", "flf2v"]
+sigma_max = 1.0
+
+[files]
+diffusion-model = [
+    "diffusion_models/MiniMax/minimax_h3_fl2va_pruned_w4a8_mixed.safetensors",
+    "**/minimax_h3_fl2va_pruned_w4a8_mixed.safetensors",
+]
+# Molmo2-8B H3 encoder (sd.cpp 4231eb08): fits on the card beside the DiT and keeps engine RAM low.
+llm = [
+    "text_encoders/Molmo2-8B-H3Encoder-Ojon-Q6_K.gguf",
+    "**/Molmo2-8B-H3Encoder-Ojon-Q6_K.gguf",
+]
+vae = [
+    "vae/MiniMax/minimax_h3_video_vae_int8_convrot.safetensors",
+    "**/minimax_h3_video_vae_int8_convrot.safetensors",
+    "**/minimax_h3_video_vae*.safetensors",
+]
+audio-vae = [
+    "vae/MiniMax/minimax_h3_audio_vae_fp32.safetensors",
+    "**/minimax_h3_audio_vae_fp32.safetensors",
+]
+
+# The W4A8 linears run on the engine's KHR-coopmat kernel (sd.cpp ks/h3-video-native).
+[generate]
+steps = 8
+cfg_scale = 1.0
+sampler = "euler"
+width = 864
+height = 480
+frames = 56
+fps = 24

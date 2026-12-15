@@ -1,0 +1,134 @@
+name = "Z-Image Turbo (W4A8)"
+roles = ["draft"]
+# A flow model: its largest sigma is 1.0.
+sigma_max = 1.0
+
+# Each file is an exact path under a model folder, or patterns tried in order
+# (`*` within a folder name, `**` across folders), so a moved file is still found.
+[files]
+diffusion-model = [
+    "diffusion_models/z_image_turbo_w4a8.safetensors",
+    "**/z_image_turbo_w4a8.safetensors",
+    "**/z*image*turbo*w4a8*.safetensors",
+]
+llm = [
+    "text_encoders/Zimage/qwen_3_4b_w4a8.safetensors",
+    "**/qwen_3_4b_w4a8.safetensors",
+]
+vae = [
+    "vae/ae_FLUX_VAE.safetensors",
+    "**/ae_FLUX_VAE.safetensors",
+    "**/ae.safetensors",
+]
+
+[generate]
+steps = 8
+cfg_scale = 1.0
+sampler = "euler"
+width = 768
+height = 768
+
+# warm_s = sampling time of the second image. vram_gb = rise over the idle card.
+# ram_gb = free system RAM the run needs (approximate).
+
+[[measured]]
+date = "2026-11-10"
+card = "RTX 4060 Ti 16 GB"
+gpu_match = "RTX 4060 Ti"
+backend = "cuda"
+engine = "stable-diffusion.cpp a3c49b13 + Rupokar patches"
+budget_gb = 16
+warm_s = 6.2
+vram_gb = 8.1
+ram_gb = 3.5
+label = "Supported"
+
+[[measured]]
+date = "2026-11-10"
+card = "RTX 4060 Ti 16 GB"
+gpu_match = "RTX 4060 Ti"
+backend = "cuda"
+engine = "stable-diffusion.cpp a3c49b13 + Rupokar patches"
+budget_gb = 8
+warm_s = 6.2
+vram_gb = 7.8
+ram_gb = 4.0
+label = "Supported"
+
+[[measured]]
+date = "2026-11-10"
+card = "RTX 4060 Ti 16 GB"
+gpu_match = "RTX 4060 Ti"
+backend = "cuda"
+engine = "stable-diffusion.cpp a3c49b13 + Rupokar patches"
+budget_gb = 4
+warm_s = 8.5
+vram_gb = 3.8
+ram_gb = 7.0
+label = "Supported"
+
+# The packed 4-bit file is much slower over Vulkan on this card than the Q5 file.
+[[measured]]
+date = "2026-11-10"
+card = "Arc Pro B60 24 GB"
+gpu_match = "Arc"
+backend = "vulkan"
+engine = "stable-diffusion.cpp a3c49b13 + Rupokar patches"
+budget_gb = 16
+warm_s = 27.9
+vram_gb = 11.8
+ram_gb = 3.0
+label = "Slow but works"
+
+[[measured]]
+date = "2026-11-10"
+card = "Arc Pro B60 24 GB"
+gpu_match = "Arc"
+backend = "vulkan"
+engine = "stable-diffusion.cpp a3c49b13 + Rupokar patches"
+budget_gb = 8
+warm_s = 27.8
+vram_gb = 8.2
+ram_gb = 3.5
+label = "Slow but works"
+
+[[measured]]
+date = "2026-11-10"
+card = "Arc Pro B60 24 GB"
+gpu_match = "Arc"
+backend = "vulkan"
+engine = "stable-diffusion.cpp a3c49b13 + Rupokar patches"
+budget_gb = 4
+warm_s = 32.0
+vram_gb = 4.2
+ram_gb = 6.0
+label = "Slow but works"
+
+# 6 GB budget. Peak engine working set 1.4 GB.
+# 1024 x 1024 rises to 6.9 GB at this budget; at a 5 GB budget it takes 15.9 s and 4.1 GB.
+[[measured]]
+date = "2026-11-10"
+card = "RTX 4060 Ti 16 GB"
+gpu_match = "RTX 4060 Ti"
+backend = "cuda"
+engine = "stable-diffusion.cpp a3c49b13 + Rupokar patches 0001-0007"
+budget_gb = 6
+warm_s = 6.3
+vram_gb = 5.4
+ram_gb = 1.5
+label = "Supported"
+engine_args = ["--mmap"]
+
+# With 8.8 GB of RAM free, as on a 16 GB machine. Peak engine working set 4.2 GB.
+[[measured]]
+date = "2026-11-10"
+card = "RTX 4060 Ti 16 GB"
+gpu_match = "RTX 4060 Ti"
+backend = "cuda"
+engine = "stable-diffusion.cpp a3c49b13 + Rupokar patches 0001-0007"
+budget_gb = 4
+warm_s = 8.7
+vram_gb = 3.8
+ram_gb = 8.5
+label = "Supported"
+engine_args = ["--mmap"]

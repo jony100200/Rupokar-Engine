@@ -1,0 +1,36 @@
+{
+  "last_node_id": 2,
+  "last_link_id": 1,
+  "nodes": [
+    {
+      "id": 1,
+      "type": "RupokarVideoGenerate",
+      "pos": [120, 120],
+      "size": [420, 380],
+      "widgets_values": [
+        "http://127.0.0.1:1234",
+        "minimax-h3-fl2va-int4-sol24",
+        "t2v",
+        "Medium close-up of a smiling barista behind a sunlit espresso counter placing a steaming ceramic latte on wood and saying warmly: \"Welcome in! Your fresh latte is ready.\"",
+        512,
+        288,
+        39,
+        8,
+        77,
+        0.15,
+        0.0,
+        "",
+        1.0
+      ]
+    },
+    {
+      "id": 2,
+      "type": "PreviewImage",
+      "pos": [600, 120],
+      "size": [360, 280],
+      "inputs": [{"name": "images", "type": "IMAGE", "link": 1}]
+    }
+  ],
+  "links": [[1, 1, 0, 2, 0, "IMAGE"]],
+  "version": 0.4
+}

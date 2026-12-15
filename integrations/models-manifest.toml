@@ -1,0 +1,305 @@
+# Curated portable v0.1.0 model catalog for Rupokar.
+# Hardware tiers: 4 GiB constrained budget baseline (tested on constrained Intel Arc Pro B60; physical 4 GB GPU pending),
+# 6 GB mid-tier, 8 GB extended tier, 16 GB+ system RAM and SSD recommended.
+# Place each file under the listed relative path inside any `models` folder in `rupokar.toml`,
+# then run `rupokar doctor` (or query `GET /rupokar/v1/catalog`) to verify discovery.
+#
+# Platform note:
+# - Images (Anima, Z-Image Turbo, MiniMax H3 Image): Intel Arc (Vulkan) and NVIDIA (CUDA).
+# - Native Talking Video (MiniMax H3 Video): shipping on Intel Arc (OpenCL); NVIDIA CUDA native video
+#   currently builds with fail-closed guards pending live RTX SVDQuant/Sol24 kernel qualification.
+
+[catalog]
+version = "0.1.0"
+tiers_vram_gb = [4, 6, 8]
+recommended_ram_gb = 16
+
+# --- 1. MiniMax H3 Video (4 GB Baseline, 1.75-1.9 GB Peak VRAM) ---
+
+[profiles.video_4gb_fl2va_4step]
+family = "MiniMax H3 Video"
+recipe = "minimax-h3-fl2va-int4-4step-sol24"
+tasks = ["t2v", "i2v", "flf2v"]
+min_vram_gb = 4
+min_ram_gb = 8
+backends = ["opencl"]
+notes = "Recommended 4-step DMAD talking video + first/last-frame chainer: tested at 4 GiB cap on constrained Intel Arc Pro B60 (~1.75 GiB tracked engine DiT peak, ~186s for 5.17s 124f with --teacache 0.15; physical 4 GB GPU qualification pending)."
+
+[[profiles.video_4gb_fl2va_4step.files]]
+role = "diffusion-model"
+path = "diffusion_models/minimax-h3-fl2va-int4.safetensors"
+approx_gb = 11.0
+
+[[profiles.video_4gb_fl2va_4step.files]]
+role = "lora"
+path = "loras/h3/minimax_h3_DMAD_4step_full_lora_avg_rank_39_bf16.safetensors"
+approx_gb = 0.35
+
+[[profiles.video_4gb_fl2va_4step.files]]
+role = "llm"
+path = "text_encoders/Molmo2-8B-H3Encoder-Ojon-Q6_K.gguf"
+approx_gb = 4.65
+
+[[profiles.video_4gb_fl2va_4step.files]]
+role = "tokenizer"
+path = "text_encoders/Molmo2-8B-Minimax-H3/tokenizer.json"
+approx_gb = 0.01
+
+[[profiles.video_4gb_fl2va_4step.files]]
+role = "vae"
+path = "vae/MiniMax-H3/minimax_h3_sol_vae_int8_convrot.safetensors"
+approx_gb = 2.0
+
+[[profiles.video_4gb_fl2va_4step.files]]
+role = "audio-vae"
+path = "vae/MiniMax/minimax_h3_audio_vae_fp32.safetensors"
+approx_gb = 0.6
+
+[profiles.video_4gb_fl2va]
+family = "MiniMax H3 Video"
+recipe = "minimax-h3-fl2va-int4-sol24"
+tasks = ["t2v", "i2v", "flf2v"]
+min_vram_gb = 4
+min_ram_gb = 8
+backends = ["opencl"]
+notes = "8-step Turbo FL2V talking video stack (tested at 4 GiB cap on constrained Intel Arc Pro B60; ~1.75 GiB tracked engine DiT peak)."
+
+[[profiles.video_4gb_fl2va.files]]
+role = "diffusion-model"
+path = "diffusion_models/minimax-h3-fl2va-int4.safetensors"
+approx_gb = 11.0
+
+[[profiles.video_4gb_fl2va.files]]
+role = "lora"
+path = "loras/Minimax h3/minimax_h3_fl2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors"
+approx_gb = 1.87
+
+[[profiles.video_4gb_fl2va.files]]
+role = "llm"
+path = "text_encoders/Molmo2-8B-H3Encoder-Ojon-Q6_K.gguf"
+approx_gb = 4.65
+
+[[profiles.video_4gb_fl2va.files]]
+role = "tokenizer"
+path = "text_encoders/Molmo2-8B-Minimax-H3/tokenizer.json"
+approx_gb = 0.01
+
+[[profiles.video_4gb_fl2va.files]]
+role = "vae"
+path = "vae/MiniMax-H3/minimax_h3_sol_vae_int8_convrot.safetensors"
+approx_gb = 2.0
+
+[[profiles.video_4gb_fl2va.files]]
+role = "audio-vae"
+path = "vae/MiniMax/minimax_h3_audio_vae_fp32.safetensors"
+approx_gb = 0.6
+
+[profiles.video_4gb_ref2v]
+family = "MiniMax H3 Video"
+recipe = "choloman-h3-w4a8-sol24"
+tasks = ["t2v", "i2v", "ref2v"]
+min_vram_gb = 4
+min_ram_gb = 8
+backends = ["opencl"]
+notes = "Identity-locked character Ref2V stack (Ojon W4A8/W6A8 + Sol24 Swin-3D; tested at 4 GiB cap on constrained Intel Arc Pro B60; ~1.9 GiB tracked engine DiT peak)."
+
+[[profiles.video_4gb_ref2v.files]]
+role = "diffusion-model"
+path = "diffusion_models/Choloman-MiniMax-H3-Ojon-W4A8-W6A8.safetensors"
+approx_gb = 12.5
+
+[[profiles.video_4gb_ref2v.files]]
+role = "llm"
+path = "text_encoders/Molmo2-8B-H3Encoder-Ojon-Q6_K.gguf"
+approx_gb = 4.65
+
+[[profiles.video_4gb_ref2v.files]]
+role = "tokenizer"
+path = "text_encoders/Molmo2-8B-Minimax-H3/tokenizer.json"
+approx_gb = 0.01
+
+[[profiles.video_4gb_ref2v.files]]
+role = "vae"
+path = "vae/MiniMax-H3/minimax_h3_sol_vae_int8_convrot.safetensors"
+approx_gb = 2.0
+
+[[profiles.video_4gb_ref2v.files]]
+role = "audio-vae"
+path = "vae/MiniMax/minimax_h3_audio_vae_fp32.safetensors"
+approx_gb = 0.6
+
+# --- 2. MiniMax H3 Image (Quality Stills with Compact Molmo2-8B Q6_K Encoder) ---
+
+[profiles.image_h3_molmo]
+family = "MiniMax H3 Image"
+recipe = "minimax-h3-image-molmo-q5"
+tasks = ["txt2img"]
+min_vram_gb = 18
+min_ram_gb = 8
+backends = ["vulkan"]
+notes = "1024x1024 B60 Vulkan measured at 18 GB configured budget; 4 MP+ and lower budgets pending."
+
+[[profiles.image_h3_molmo.files]]
+role = "diffusion-model"
+path = "diffusion_models/MiniMax-H3-Image-Ojon-Q5.gguf"
+approx_gb = 13.91
+
+[[profiles.image_h3_molmo.files]]
+role = "llm"
+path = "text_encoders/Molmo2-8B-H3Encoder-Ojon-Q6_K.gguf"
+approx_gb = 4.65
+
+[[profiles.image_h3_molmo.files]]
+role = "vae"
+path = "vae/minimax_h3_image_vae_fp16.safetensors"
+approx_gb = 0.32
+
+# --- 3. Anima (2-4 GB Baseline Anime & Illustration) ---
+
+[profiles.image_4gb_anima]
+family = "Anima"
+recipe = "anima-q6k"
+tasks = ["txt2img", "img2img", "inpaint"]
+min_vram_gb = 4
+min_ram_gb = 6
+backends = ["cuda", "vulkan"]
+notes = "Lightweight anime & illustration generator (tested at 4 GB configured budget on larger cards; physical 4 GB GPU qualification pending)."
+
+[[profiles.image_4gb_anima.files]]
+role = "diffusion-model"
+path = "unet/anima-base-v1.0-Q6_K.gguf"
+approx_gb = 1.9
+
+[[profiles.image_4gb_anima.files]]
+role = "llm"
+path = "text_encoders/Anima/qwen_3_06b_base.safetensors"
+approx_gb = 1.2
+
+[[profiles.image_4gb_anima.files]]
+role = "vae"
+path = "vae/qwen_image_vae.safetensors"
+approx_gb = 0.25
+
+# --- 4. Z-Image Turbo (4-8 GB Fast Photoreal & Draft) ---
+
+[profiles.image_4gb_zimage_q5]
+family = "Z-Image Turbo"
+recipe = "zimage-turbo-q5"
+tasks = ["txt2img", "img2img", "inpaint"]
+min_vram_gb = 4
+min_ram_gb = 8
+backends = ["cuda", "vulkan"]
+notes = "Fast 8-step photoreal/draft generator (tested at 4 GB / 6 GB / 8 GB configured budgets on larger cards)."
+
+[[profiles.image_4gb_zimage_q5.files]]
+role = "diffusion-model"
+path = "diffusion_models/Z-Image/z-image-turbo-q5_k_m.gguf"
+approx_gb = 4.9
+
+[[profiles.image_4gb_zimage_q5.files]]
+role = "llm"
+path = "text_encoders/Qwen3-4B-Q4_K_M.gguf"
+approx_gb = 2.5
+
+[[profiles.image_4gb_zimage_q5.files]]
+role = "vae"
+path = "vae/ae_FLUX_VAE.safetensors"
+approx_gb = 0.33
+
+[profiles.image_4gb_zimage_w4a8]
+family = "Z-Image Turbo"
+recipe = "zimage-turbo-w4a8"
+tasks = ["txt2img", "img2img", "inpaint"]
+min_vram_gb = 4
+min_ram_gb = 8
+backends = ["cuda", "vulkan"]
+notes = "Compact W4A8 Z-Image Turbo variant (3.3 GB DiT; 8.5s CUDA / ~32s Vulkan warm at 4 GB budget)."
+
+[[profiles.image_4gb_zimage_w4a8.files]]
+role = "diffusion-model"
+path = "diffusion_models/z_image_turbo_w4a8.safetensors"
+approx_gb = 3.3
+
+[[profiles.image_4gb_zimage_w4a8.files]]
+role = "llm"
+path = "text_encoders/Zimage/qwen_3_4b_w4a8.safetensors"
+approx_gb = 2.7
+
+[[profiles.image_4gb_zimage_w4a8.files]]
+role = "vae"
+path = "vae/ae_FLUX_VAE.safetensors"
+approx_gb = 0.33
+
+# --- FLUX.2 Klein Base 4B: measured Q5 reference, Ojon Q4 pending ---
+[profiles.image_flux2_klein_base_q5]
+family = "FLUX.2 Klein Base 4B"
+recipe = "flux2-klein-4b-q5"
+tasks = ["txt2img", "edit"]
+min_vram_gb = 6
+min_ram_gb = 8
+backends = ["cuda"]
+notes = "Measured RTX 4060 Ti 6 GB configured budget; Q4/Intel qualification pending."
+
+[[profiles.image_flux2_klein_base_q5.files]]
+role = "diffusion-model"
+path = "unet/flux-2-klein-base-4b-Q5_K-ks.gguf"
+approx_gb = 2.73
+
+[[profiles.image_flux2_klein_base_q5.files]]
+role = "llm"
+path = "text_encoders/Qwen3-4B-Q4_K_M.gguf"
+approx_gb = 2.5
+
+[[profiles.image_flux2_klein_base_q5.files]]
+role = "vae"
+path = "vae/flux2-vae.safetensors"
+approx_gb = 0.33
+
+# --- Krea 2 Turbo ---
+[profiles.image_krea2_q5]
+family = "Krea 2 Turbo"
+recipe = "krea2-turbo-q5"
+tasks = ["txt2img"]
+min_vram_gb = 4
+min_ram_gb = 16
+backends = ["cuda", "vulkan"]
+notes = "4 GB configured budget on larger cards; observed rises can exceed 4 GB. Not a physical 4 GB qualification."
+
+[[profiles.image_krea2_q5.files]]
+role = "diffusion-model"
+path = "unet/Krea-2-Turbo-Q5_K_M.gguf"
+approx_gb = 8.87
+
+[[profiles.image_krea2_q5.files]]
+role = "llm"
+path = "clip/Qwen3VL-4B-Instruct-abliterated-Q8_0.gguf"
+approx_gb = 4.5
+
+[[profiles.image_krea2_q5.files]]
+role = "vae"
+path = "vae/wanvideo/Wan2_1_VAE_bf16.safetensors"
+approx_gb = 0.25
+
+[profiles.image_krea2_nvfp4]
+family = "Krea 2 Turbo"
+recipe = "krea2-turbo-nvfp4"
+tasks = ["txt2img"]
+min_vram_gb = 6
+min_ram_gb = 16
+backends = ["cuda"]
+notes = "Requires patched NVFP4 loader. RTX 6 GB configured budget measured; Intel host parity pending."
+
+[[profiles.image_krea2_nvfp4.files]]
+role = "diffusion-model"
+path = "diffusion_models/Flux/krea2_turbo_nvfp4.safetensors"
+approx_gb = 7.67
+
+[[profiles.image_krea2_nvfp4.files]]
+role = "llm"
+path = "clip/Qwen3VL-4B-Instruct-abliterated-Q8_0.gguf"
+approx_gb = 4.5
+
+[[profiles.image_krea2_nvfp4.files]]
+role = "vae"
+path = "vae/wanvideo/Wan2_1_VAE_bf16.safetensors"
+approx_gb = 0.25

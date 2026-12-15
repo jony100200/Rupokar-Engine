@@ -1,0 +1,169 @@
+name = "Krea 2 Turbo (Q5_K_M)"
+roles = ["quality"]
+# A flow model: its largest sigma is 1.0.
+sigma_max = 1.0
+
+# Each file is an exact path under a model folder, or patterns tried in order
+# (`*` within a folder name, `**` across folders), so a moved file is still found.
+[files]
+diffusion-model = [
+    "unet/Krea-2-Turbo-Q5_K_M.gguf",
+    "**/Krea-2-Turbo-Q5_K_M.gguf",
+    "**/Krea*2*Turbo*Q5_K_M*.gguf",
+]
+llm = [
+    "clip/Qwen3VL-4B-Instruct-abliterated-Q8_0.gguf",
+    "**/Qwen3VL-4B-Instruct*Q8_0.gguf",
+]
+vae = [
+    "vae/wanvideo/Wan2_1_VAE_bf16.safetensors",
+    "**/Wan2_1_VAE_bf16.safetensors",
+    "**/Wan2*1*VAE*bf16*.safetensors",
+]
+
+[generate]
+steps = 8
+cfg_scale = 1.0
+sampler = "euler"
+width = 768
+height = 768
+flash_attention = true
+
+# warm_s = sampling time of the second image. vram_gb = rise over the idle card.
+# ram_gb = free system RAM the run needs (approximate).
+
+[[measured]]
+date = "2026-11-10"
+card = "RTX 4060 Ti 16 GB"
+gpu_match = "RTX 4060 Ti"
+backend = "cuda"
+engine = "stable-diffusion.cpp a3c49b13 + Rupokar patches"
+budget_gb = 16
+warm_s = 10.6
+vram_gb = 10.2
+ram_gb = 4.5
+label = "Supported"
+
+# With under 11 GB of free RAM the model goes to disk and this takes 86.7 s per image.
+[[measured]]
+date = "2026-11-10"
+card = "RTX 4060 Ti 16 GB"
+gpu_match = "RTX 4060 Ti"
+backend = "cuda"
+engine = "stable-diffusion.cpp a3c49b13 + Rupokar patches"
+budget_gb = 8
+warm_s = 20.5
+vram_gb = 8.5
+ram_gb = 11.0
+label = "Supported"
+
+[[measured]]
+date = "2026-11-10"
+card = "RTX 4060 Ti 16 GB"
+gpu_match = "RTX 4060 Ti"
+backend = "cuda"
+engine = "stable-diffusion.cpp a3c49b13 + Rupokar patches"
+budget_gb = 4
+warm_s = 34.0
+vram_gb = 4.2
+ram_gb = 11.0
+label = "Slow but works"
+
+[[measured]]
+date = "2026-11-10"
+card = "Arc Pro B60 24 GB"
+gpu_match = "Arc"
+backend = "vulkan"
+engine = "stable-diffusion.cpp a3c49b13 + Rupokar patches"
+budget_gb = 16
+warm_s = 19.6
+vram_gb = 16.1
+ram_gb = 3.0
+label = "Supported"
+
+# At this budget the model does not stay on the card and each image re-stages it.
+[[measured]]
+date = "2026-11-10"
+card = "Arc Pro B60 24 GB"
+gpu_match = "Arc"
+backend = "vulkan"
+engine = "stable-diffusion.cpp a3c49b13 + Rupokar patches"
+budget_gb = 8
+warm_s = 98.9
+vram_gb = 8.2
+ram_gb = 8.0
+label = "Slow but works"
+
+# One image took 404.6 s; the second did not finish in 8 minutes.
+[[measured]]
+date = "2026-11-10"
+card = "Arc Pro B60 24 GB"
+gpu_match = "Arc"
+backend = "vulkan"
+engine = "stable-diffusion.cpp a3c49b13 + Rupokar patches"
+budget_gb = 4
+warm_s = 404.6
+vram_gb = 4.3
+ram_gb = 7.5
+label = "Not practical"
+
+# 6 GB budget, measured with 17 GB of RAM free (peak engine working set 9.3 GB).
+# Before patches 0005-0007 this setting needed the whole model copied to RAM and was
+# stopped with free RAM under 3 GB. 1024 x 1024: 44.2 s.
+[[measured]]
+date = "2026-11-10"
+card = "RTX 4060 Ti 16 GB"
+gpu_match = "RTX 4060 Ti"
+backend = "cuda"
+engine = "stable-diffusion.cpp a3c49b13 + Rupokar patches 0001-0007"
+budget_gb = 6
+warm_s = 37.7
+vram_gb = 6.2
+ram_gb = 17.0
+label = "Slow but works"
+engine_args = ["--mmap"]
+
+# The same with 9.4 GB of RAM free, as on a 16 GB machine: before patches 0005-0007, 112.0 s.
+# Peak engine working set 7.6 GB, free RAM never under 3.3 GB. Steps after the first run
+# at 4.1 s; each image first reloads the blocks kept on the card, here from a USB SSD.
+[[measured]]
+date = "2026-11-10"
+card = "RTX 4060 Ti 16 GB"
+gpu_match = "RTX 4060 Ti"
+backend = "cuda"
+engine = "stable-diffusion.cpp a3c49b13 + Rupokar patches 0001-0007"
+budget_gb = 6
+warm_s = 58.5
+vram_gb = 6.2
+ram_gb = 9.4
+label = "Slow but works"
+engine_args = ["--mmap"]
+
+# 5 GB budget: the rise stays under 6 GB. 1024 x 1024: 56.1 s, 5.3 GB.
+[[measured]]
+date = "2026-11-10"
+card = "RTX 4060 Ti 16 GB"
+gpu_match = "RTX 4060 Ti"
+backend = "cuda"
+engine = "stable-diffusion.cpp a3c49b13 + Rupokar patches 0001-0007"
+budget_gb = 5
+warm_s = 42.7
+vram_gb = 5.4
+ram_gb = 17.0
+label = "Slow but works"
+engine_args = ["--mmap"]
+
+# What a 6 GB card gets after the 1.5 GB margin, with 9.6 GB of RAM free as on a 16 GB machine.
+# Peak engine working set 7.7 GB, free RAM never under 3.2 GB.
+[[measured]]
+date = "2026-11-10"
+card = "RTX 4060 Ti 16 GB"
+gpu_match = "RTX 4060 Ti"
+backend = "cuda"
+engine = "stable-diffusion.cpp a3c49b13 + Rupokar patches 0001-0007"
+budget_gb = 4
+warm_s = 52.4
+vram_gb = 4.2
+ram_gb = 9.5
+label = "Slow but works"
+engine_args = ["--mmap"]

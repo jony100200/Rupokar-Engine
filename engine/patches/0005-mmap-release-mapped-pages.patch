@@ -1,0 +1,180 @@
+mmap : hand mapped weight pages back to the OS once they are on the device
+
+With --mmap, weights that are staged to the GPU from the mapping (params on
+cpu) or copied out of it (params on disk) stayed in the process working set,
+so a model streamed per step ended up fully resident in RAM anyway.
+After the copy completes, the pages are dropped from the working set
+(VirtualUnlock on unlocked pages on Windows, MADV_DONTNEED elsewhere). They
+stay in the OS file cache and count as available memory. Copy-on-write
+mappings are left alone.
+Measured on Krea 2 Turbo Q5_K_M, CUDA, --max-vram 6, 768x768, 8 steps:
+before, peak working set 13.0 GB and free RAM fell under 2.7 GB (run
+stopped); after, peak working set 1.4 GB, free RAM never under 12.3 GB,
+warm sampling 36.7 s against 32.1 s without --mmap. Pixel statistics of
+the image are identical to the run without --mmap.
+
+
+
+diff --git a/src/core/util.cpp b/src/core/util.cpp
+index 9de1ace2..04ee81df 100644
+--- a/src/core/util.cpp
++++ b/src/core/util.cpp
+@@ -193,7 +193,9 @@ std::unique_ptr<MmapWrapper> MmapWrapper::create(const std::string& filename, bo
+         return nullptr;
+     }
+ 
+-    return std::make_unique<MmapWrapperImpl>(mapped_data, file_size, file_handle, mapping_handle);
++    std::unique_ptr<MmapWrapper> wrapper = std::make_unique<MmapWrapperImpl>(mapped_data, file_size, file_handle, mapping_handle);
++    wrapper->writable_                   = writable;
++    return wrapper;
+ }
+ 
+ #else  // Unix
+@@ -322,7 +324,9 @@ std::unique_ptr<MmapWrapper> MmapWrapper::create(const std::string& filename, bo
+     }
+ #endif
+ 
+-    return std::make_unique<MmapWrapperImpl>(mapped_data, file_size, file_descriptor);
++    std::unique_ptr<MmapWrapper> wrapper = std::make_unique<MmapWrapperImpl>(mapped_data, file_size, file_descriptor);
++    wrapper->writable_                   = writable;
++    return wrapper;
+ }
+ 
+ #endif
+@@ -332,9 +336,46 @@ bool MmapWrapper::copy_data(void* buf, size_t n, size_t offset) const {
+         return false;
+     }
+     std::memcpy(buf, data() + offset, n);
++    release_pages(data() + offset, n);
+     return true;
+ }
+ 
++bool MmapWrapper::contains(const void* p, size_t n) const {
++    const uintptr_t begin = reinterpret_cast<uintptr_t>(data_);
++    const uintptr_t at    = reinterpret_cast<uintptr_t>(p);
++    return data_ != nullptr && at >= begin && at - begin <= size_ && n <= size_ - (at - begin);
++}
++
++void MmapWrapper::release_pages(const void* p, size_t n) const {
++    if (writable_ || n == 0 || !contains(p, n)) {
++        return;
++    }
++#ifdef _WIN32
++    static const size_t page = [] {
++        SYSTEM_INFO info{};
++        GetSystemInfo(&info);
++        return static_cast<size_t>(info.dwPageSize);
++    }();
++#else
++    static const size_t page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
++#endif
++    // Only whole pages inside the range: a neighbouring tensor may still be in use.
++    const uintptr_t begin = (reinterpret_cast<uintptr_t>(p) + page - 1) & ~(uintptr_t)(page - 1);
++    const uintptr_t end   = (reinterpret_cast<uintptr_t>(p) + n) & ~(uintptr_t)(page - 1);
++    if (end <= begin) {
++        return;
++    }
++#ifdef _WIN32
++    // On pages that are not locked this fails with ERROR_NOT_LOCKED and removes them from the
++    // working set, which is the documented way to trim part of it.
++    VirtualUnlock(reinterpret_cast<void*>(begin), end - begin);
++#else
++    // Read-only private mapping: the pages are dropped from this process and re-read from the
++    // page cache on the next touch.
++    madvise(reinterpret_cast<void*>(begin), end - begin, MADV_DONTNEED);
++#endif
++}
++
+ // get_num_physical_cores is copy from
+ // https://github.com/ggerganov/llama.cpp/blob/master/examples/common.cpp
+ // LICENSE: https://github.com/ggerganov/llama.cpp/blob/master/LICENSE
+diff --git a/src/core/util.h b/src/core/util.h
+index 0929f60e..507da2d2 100644
+--- a/src/core/util.h
++++ b/src/core/util.h
+@@ -66,11 +66,18 @@ public:
+     size_t size() const { return size_; }
+     bool copy_data(void* buf, size_t n, size_t offset) const;
+ 
++    bool contains(const void* p, size_t n) const;
++    // Takes the mapped pages under [p, p + n) out of the process's resident memory once their
++    // contents live elsewhere. They stay in the OS file cache, count as available memory, and
++    // fault back in when touched again. Copy-on-write mappings are left alone.
++    void release_pages(const void* p, size_t n) const;
++
+ protected:
+     MmapWrapper(void* data, size_t size)
+         : data_(data), size_(size) {}
+-    void* data_  = nullptr;
+-    size_t size_ = 0;
++    void* data_    = nullptr;
++    size_t size_   = 0;
++    bool writable_ = false;
+ };
+ 
+ std::string path_join(const std::string& p1, const std::string& p2);
+diff --git a/src/model_loader.cpp b/src/model_loader.cpp
+index 7515996d..29d79417 100644
+--- a/src/model_loader.cpp
++++ b/src/model_loader.cpp
+@@ -1097,6 +1097,15 @@ std::vector<MmapTensorStore> ModelLoader::mmap_tensors(std::map<std::string, ggm
+     return result;
+ }
+ 
++void ModelLoader::release_mapped_pages(const void* data, size_t size) const {
++    for (const auto& fdata : file_data) {
++        if (fdata.mmapped && fdata.mmapped->contains(data, size)) {
++            fdata.mmapped->release_pages(data, size);
++            return;
++        }
++    }
++}
++
+ std::vector<ggml_backend_buffer_t> ModelLoader::get_device_mmap_buffers() const {
+     std::vector<ggml_backend_buffer_t> buffers;
+     for (const auto& fdata : file_data) {
+diff --git a/src/model_loader.h b/src/model_loader.h
+index aae35909..030459c2 100644
+--- a/src/model_loader.h
++++ b/src/model_loader.h
+@@ -135,6 +135,8 @@ public:
+                                               bool writable                        = true,
+                                               ggml_backend_dev_t device            = nullptr);
+     std::vector<ggml_backend_buffer_t> get_device_mmap_buffers() const;
++    // Weights mapped from a file and now copied to a device: drop their pages from resident memory.
++    void release_mapped_pages(const void* data, size_t size) const;
+     bool load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
+                       bool use_mmap                                    = false,
+                       const std::set<std::string>* target_tensor_names = nullptr,
+diff --git a/src/model_manager.cpp b/src/model_manager.cpp
+index 838ec219..05bf7f0a 100644
+--- a/src/model_manager.cpp
++++ b/src/model_manager.cpp
+@@ -587,6 +587,13 @@ bool ModelManager::stage_tensors_to_compute_backend(const std::vector<TensorStat
+                 state->staged_to_compute_backend = true;
+             }
+             ggml_backend_synchronize(compute_backend);
++            for (const auto& staged_tensor : staged_tensors) {
++                // The source is the params copy; when it is a mapped file it is no longer needed in RAM.
++                ggml_tensor* source = staged_tensor.second;
++                if (source->buffer != nullptr && ggml_backend_buffer_is_host(source->buffer)) {
++                    model_loader_.release_mapped_pages(source->data, ggml_nbytes(source));
++                }
++            }
+ 
+             auto block             = std::make_unique<ComputeStagingBlock>();
+             block->compute_backend = compute_backend;
+diff --git a/src/model_manager_prefetch.cpp b/src/model_manager_prefetch.cpp
+index 4056b8f0..4a8fb72e 100644
+--- a/src/model_manager_prefetch.cpp
++++ b/src/model_manager_prefetch.cpp
+@@ -341,6 +341,9 @@ bool ModelManager::activate_prefetched_params(
+             std::swap(state->tensor->extra, staging_tensor->extra);
+             state->staged_to_compute_backend = true;
+             state->last_use_epoch            = use_epoch;
++            if (staging_tensor->buffer != nullptr && ggml_backend_buffer_is_host(staging_tensor->buffer)) {
++                model_loader_.release_mapped_pages(staging_tensor->data, ggml_nbytes(staging_tensor));
++            }
+         }
+         compute_staging_blocks_.push_back(std::move(staging_block));
+     }

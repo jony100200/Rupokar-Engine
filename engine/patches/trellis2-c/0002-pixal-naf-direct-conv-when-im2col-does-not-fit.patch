@@ -1,0 +1,140 @@
+diff --git a/src/architectures/pixal_naf/pixal_naf.c b/src/architectures/pixal_naf/pixal_naf.c
+index 4ddd275..307846f 100644
+--- a/src/architectures/pixal_naf/pixal_naf.c
++++ b/src/architectures/pixal_naf/pixal_naf.c
+@@ -1,5 +1,16 @@
+ #include "pixal_naf.h"
+ 
++#include "ggml-alloc.h"
++#include "ggml-backend.h"
++#include "ggml-cpu.h"
++
++#ifdef _WIN32
++#define WIN32_LEAN_AND_MEAN
++#include <windows.h>
++#else
++#include <unistd.h>
++#endif
++
+ #include <math.h>
+ #include <stdarg.h>
+ #include <stdio.h>
+@@ -1087,6 +1098,70 @@ static struct ggml_tensor * ggml_adaptive_pool_divisible(
+         0.0f);
+ }
+ 
++static int naf_cpu_threads(void) {
++#ifdef _WIN32
++    const int n = (int) GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
++#else
++    const int n = (int) sysconf(_SC_NPROCESSORS_ONLN);
++#endif
++    return n > 2 ? n - 1 : 1;
++}
++
++/* The same encoder graph on a CPU backend, with the device weights copied to host
++ * tensors (37 tensors, 2.5 MiB). Used when the device graph does not fit. */
++static trellis_status naf_query_key_on_cpu(
++    const trellis_pixal_naf_ggml_weights * weights,
++    const float * image_nchw,
++    int batch,
++    int image_h,
++    int image_w,
++    int output_h,
++    int output_w,
++    int key_h,
++    int key_w,
++    float * query_bhwc,
++    size_t query_count,
++    float * key_bhwc,
++    size_t key_count) {
++    trellis_backend_context cpu = {0};
++    trellis_status status = trellis_backend_init(&cpu, TRELLIS_BACKEND_CPU, 0);
++    if (status != TRELLIS_STATUS_OK) {
++        return status;
++    }
++    ggml_backend_cpu_set_n_threads(cpu.backend, naf_cpu_threads());
++    struct ggml_init_params params = {
++        .mem_size = ggml_tensor_overhead() * (TRELLIS_PIXAL_NAF_WEIGHT_COUNT + 1),
++        .mem_buffer = NULL,
++        .no_alloc = true,
++    };
++    struct ggml_context * ctx = ggml_init(params);
++    ggml_backend_buffer_t buffer = NULL;
++    trellis_pixal_naf_ggml_weights host = {0};
++    if (ctx == NULL) {
++        trellis_backend_free(&cpu);
++        return TRELLIS_STATUS_OUT_OF_MEMORY;
++    }
++    host.n_tensors = weights->n_tensors;
++    for (size_t i = 0; i < TRELLIS_PIXAL_NAF_WEIGHT_COUNT; ++i) {
++        host.tensors[i] = ggml_dup_tensor(ctx, weights->tensors[i]);
++    }
++    buffer = ggml_backend_alloc_ctx_tensors(ctx, cpu.backend);
++    if (buffer == NULL) {
++        status = TRELLIS_STATUS_OUT_OF_MEMORY;
++    } else {
++        for (size_t i = 0; i < TRELLIS_PIXAL_NAF_WEIGHT_COUNT; ++i) {
++            ggml_backend_tensor_get(weights->tensors[i], host.tensors[i]->data, 0, ggml_nbytes(weights->tensors[i]));
++        }
++        status = trellis_pixal_naf_query_key_forward_ggml_host(
++            &cpu, &host, image_nchw, batch, image_h, image_w, output_h, output_w, key_h, key_w,
++            query_bhwc, query_count, key_bhwc, key_count);
++        ggml_backend_buffer_free(buffer);
++    }
++    ggml_free(ctx);
++    trellis_backend_free(&cpu);
++    return status;
++}
++
+ trellis_status trellis_pixal_naf_query_key_forward_ggml_host(
+     const trellis_backend_context * backend,
+     const trellis_pixal_naf_ggml_weights * weights,
+@@ -1134,6 +1209,13 @@ trellis_status trellis_pixal_naf_query_key_forward_ggml_host(
+         .mem_buffer = NULL,
+         .no_alloc = true,
+     };
++    /* Vulkan uses im2col convolutions. At the cascade's 1024 image their workspace
++     * is about 12 GiB with single buffers past the device's allocation limit (Arc
++     * Pro B60), and Vulkan's direct convolution dispatches more workgroups than the
++     * device allows, so a graph that does not fit runs on the CPU backend instead
++     * (the weights are 2.5 MiB; see naf_query_key_on_cpu). */
++    const int use_direct_conv = backend->kind != TRELLIS_BACKEND_VULKAN;
++    {
+     struct ggml_context * ctx = ggml_init(params);
+     if (ctx == NULL) {
+         return TRELLIS_STATUS_OUT_OF_MEMORY;
+@@ -1157,7 +1239,6 @@ trellis_status trellis_pixal_naf_query_key_forward_ggml_host(
+             batch,
+             GGML_SCALE_MODE_BILINEAR);
+     }
+-    const int use_direct_conv = backend->kind != TRELLIS_BACKEND_VULKAN;
+     struct ggml_tensor * encoder = ggml_encoder_branch(
+         ctx, weights, NAF_ENCODER_BASE, 1, use_direct_conv, encoder_image);
+     struct ggml_tensor * sem_encoder = ggml_encoder_branch(
+@@ -1185,12 +1266,18 @@ trellis_status trellis_pixal_naf_query_key_forward_ggml_host(
+     if (allocator == NULL || !ggml_gallocr_alloc_graph(allocator, graph)) {
+         if (allocator != NULL) ggml_gallocr_free(allocator);
+         ggml_free(ctx);
++        if (backend->kind == TRELLIS_BACKEND_VULKAN) {
++            TRELLIS_INFO("Pixal NAF encoder: Vulkan workspace does not fit at image=%dx%d; running the encoder on the CPU", image_h, image_w);
++            return naf_query_key_on_cpu(weights, image_nchw, batch, image_h, image_w, output_h, output_w, key_h, key_w,
++                query_bhwc, query_count, key_bhwc, key_count);
++        }
+         return TRELLIS_STATUS_OUT_OF_MEMORY;
+     }
+ 
+     TRELLIS_INFO(
+-        "Pixal NAF encoder: backend=%s image=%dx%d query=%dx%d key=%dx%d graph_workspace=%.1f MiB query_host=%.1f MiB key_host=%.1f MiB",
++        "Pixal NAF encoder: backend=%s conv=%s image=%dx%d query=%dx%d key=%dx%d graph_workspace=%.1f MiB query_host=%.1f MiB key_host=%.1f MiB",
+         trellis_backend_kind_name(backend->kind),
++        use_direct_conv ? "direct" : "im2col",
+         image_h,
+         image_w,
+         output_h,
+@@ -1222,4 +1309,5 @@ trellis_status trellis_pixal_naf_query_key_forward_ggml_host(
+     ggml_gallocr_free(allocator);
+     ggml_free(ctx);
+     return status;
++    }
+ }

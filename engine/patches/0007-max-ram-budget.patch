@@ -1,0 +1,213 @@
+cli : --max-ram, a RAM budget for weights held in memory
+
+Like --max-vram for the card: the caller says how much system RAM the
+weights may hold (CPU param copies and, with --mmap, mapped pages kept
+resident between steps). Without it the planner keeps its default of free
+RAM less max(2 GiB, 10%), which on a busy machine let free RAM fall to
+2.6 GB. The planner hands what it leaves of the budget to the model manager
+for mapped pages.
+Measured on Krea 2 Turbo Q5_K_M, CUDA, --max-vram 6, --mmap, 768x768, with
+9.4 GB of RAM available: default budget, free RAM fell to 2.6 GB (run
+stopped); --max-ram 6.5, free RAM never under 3.3 GB, 58.5 s warm.
+
+
+
+diff --git a/examples/common/common.cpp b/examples/common/common.cpp
+index 70107a39..4a675f27 100644
+--- a/examples/common/common.cpp
++++ b/examples/common/common.cpp
+@@ -582,6 +582,11 @@ ArgOptions SDContextParams::get_options() {
+          "optional per-device budget in GiB for managed weights and runner buffers during automatic graph-cut execution. Accepts a single value or assignments by backend/device, e.g. 6 or cuda0=6,vulkan0=4. 0 uses live free VRAM without an explicit budget; a negative value reserves that much free VRAM",
+          0,
+          &max_vram},
++        {"",
++         "--max-ram",
++         "optional budget in GiB of system RAM for weights held in memory: copies of weights placed on the CPU and, with --mmap, mapped pages kept resident between steps. 0 uses free RAM less max(2 GiB, 10%)",
++         0,
++         &max_ram},
+     };
+ 
+     options.int_options = {
+@@ -999,6 +1004,7 @@ std::string SDContextParams::to_string() const {
+         << "  sampler_rng_type: " << sd_rng_type_name(sampler_rng_type) << ",\n"
+         << "  offload_params_to_cpu: " << (offload_params_to_cpu ? "true" : "false") << ",\n"
+         << "  max_vram: \"" << max_vram << "\",\n"
++        << "  max_ram: \"" << max_ram << "\",\n"
+         << "  disable_prefetch: " << (disable_prefetch ? "true" : "false") << ",\n"
+         << "  disable_segmented_compute: " << (disable_segmented_compute ? "true" : "false") << ",\n"
+         << "  batched_cfg: " << (batched_cfg ? "true" : "false") << ",\n"
+@@ -1083,6 +1089,7 @@ sd_ctx_params_t SDContextParams::to_sd_ctx_params_t() {
+     sd_ctx_params.force_sdxl_vae_conv_scale       = force_sdxl_vae_conv_scale;
+     sd_ctx_params.vae_format                      = str_to_vae_format(vae_format);
+     sd_ctx_params.max_vram                        = max_vram.c_str();
++    sd_ctx_params.max_ram                         = max_ram.c_str();
+     sd_ctx_params.disable_prefetch                = disable_prefetch;
+     sd_ctx_params.disable_segmented_compute       = disable_segmented_compute;
+     sd_ctx_params.batched_cfg                     = batched_cfg;
+diff --git a/examples/common/common.h b/examples/common/common.h
+index d4df4fad..af7e7dee 100644
+--- a/examples/common/common.h
++++ b/examples/common/common.h
+@@ -161,6 +161,7 @@ struct SDContextParams {
+     rng_type_t sampler_rng_type    = RNG_TYPE_COUNT;
+     bool offload_params_to_cpu     = false;
+     std::string max_vram           = "0";
++    std::string max_ram            = "0";
+     bool disable_prefetch          = false;
+     bool disable_segmented_compute = false;
+     bool eager_load                = false;
+diff --git a/include/stable-diffusion.h b/include/stable-diffusion.h
+index 7453a3f8..5c32fe03 100644
+--- a/include/stable-diffusion.h
++++ b/include/stable-diffusion.h
+@@ -256,6 +256,7 @@ typedef struct {
+     int conditioning_cache_size;  // Maximum cached conditioning entries per context; 0 disables caching (default: 4)
+     const char* flash_attn_mode;  // on/off/auto or module assignments (e.g. "auto,te=off"); NULL/empty honors legacy flags.
+     const char* conv_direct_mode;  // on/off/auto or diffusion/vae/controlnet assignments; NULL/empty honors legacy flags.
++    const char* max_ram;  // GiB of system RAM for weights held in memory, copies and mapped pages kept resident alike; NULL/"0" = free RAM less max(2 GiB, 10%)
+ } sd_ctx_params_t;
+ 
+ typedef struct {
+diff --git a/src/core/backend_fit.cpp b/src/core/backend_fit.cpp
+index 2df61f36..0afa99b5 100644
+--- a/src/core/backend_fit.cpp
++++ b/src/core/backend_fit.cpp
+@@ -461,9 +461,11 @@ namespace sd::backend_fit {
+     bool derive_backend_specs(ModelLoader& loader,
+                               ggml_type override_wtype,
+                               bool enable_mmap,
++                              int64_t max_ram_bytes,
+                               sd::ggml_graph_cut::MaxVramAssignment& budgets,
+                               std::string& runtime_spec,
+-                              std::string& params_spec) {
++                              std::string& params_spec,
++                              int64_t* ram_left) {
+         std::string error;
+         if (!budgets.canonicalize_backend_keys(&error)) {
+             LOG_ERROR("%s", error.c_str());
+@@ -479,8 +481,12 @@ namespace sd::backend_fit {
+             LOG_ERROR("%s", error.c_str());
+             return false;
+         }
+-        const int64_t free_ram   = available_ram_bytes();
+-        const int64_t ram_budget = std::max<int64_t>(free_ram - std::max<int64_t>(2048 * MiB, free_ram / 10), 0);
++        const int64_t free_ram = available_ram_bytes();
++        int64_t ram_budget     = std::max<int64_t>(free_ram - std::max<int64_t>(2048 * MiB, free_ram / 10), 0);
++        if (max_ram_bytes > 0) {
++            // The caller owns the margin; free RAM still caps it.
++            ram_budget = free_ram >= 0 ? std::min(max_ram_bytes, free_ram) : max_ram_bytes;
++        }
+         const auto plan          = compute_plan(components, devices, ram_budget, runtimes);
+         params_spec.clear();
+         if (!plan.valid) {
+@@ -494,6 +500,15 @@ namespace sd::backend_fit {
+         }
+ 
+         print_plan(plan, components, devices, free_ram, ram_budget);
++        if (ram_left != nullptr) {
++            int64_t left = ram_budget;
++            for (size_t ci = 0; ci < components.size(); ++ci) {
++                if (plan.decisions[ci].params_location == ParamsLocation::CPU) {
++                    left -= components[ci].ram_bytes;
++                }
++            }
++            *ram_left = std::max<int64_t>(left, 0);
++        }
+         for (size_t ci = 0; ci < components.size(); ++ci) {
+             if (components[ci].params_bytes == 0) {
+                 continue;
+diff --git a/src/core/backend_fit.h b/src/core/backend_fit.h
+index c8adb834..a5eb8510 100644
+--- a/src/core/backend_fit.h
++++ b/src/core/backend_fit.h
+@@ -12,12 +12,16 @@ namespace sd::backend_fit {
+     // Physical memory the OS could hand out now (file cache included), or -1 when unknown.
+     int64_t available_ram_bytes();
+ 
++    // `max_ram_bytes` > 0 replaces the default RAM budget (free RAM less max(2 GiB, 10%)).
++    // `ram_left` receives what the plan leaves of the RAM budget.
+     bool derive_backend_specs(ModelLoader& loader,
+                               ggml_type override_wtype,
+                               bool enable_mmap,
++                              int64_t max_ram_bytes,
+                               sd::ggml_graph_cut::MaxVramAssignment& budgets,
+                               std::string& runtime_spec,
+-                              std::string& params_spec);
++                              std::string& params_spec,
++                              int64_t* ram_left = nullptr);
+ 
+     bool prepare_vae_decode_retry_tiling(sd_tiling_params_t& tiling_params,
+                                          bool prefer_temporal_tiling,
+diff --git a/src/model_manager.h b/src/model_manager.h
+index 83ee3cf1..51331cc3 100644
+--- a/src/model_manager.h
++++ b/src/model_manager.h
+@@ -213,6 +213,7 @@ public:
+     }
+     void set_prefetch_disabled(bool disabled) { prefetch_disabled_ = disabled; }
+     void set_enable_mmap(bool enable_mmap) { enable_mmap_ = enable_mmap; }
++    void set_kept_mapped_budget(int64_t bytes) { kept_mapped_budget_ = bytes; }
+     void set_writable_mmap(bool writable_mmap) { writable_mmap_ = writable_mmap; }
+     void set_common_ignore_tensors(std::set<std::string> ignore_tensors);
+     bool prepare_lora_sources(std::vector<LoraSpec>& loras);
+diff --git a/src/pipeline/diffusion_engine.cpp b/src/pipeline/diffusion_engine.cpp
+index 3c6dd7e2..00792a70 100644
+--- a/src/pipeline/diffusion_engine.cpp
++++ b/src/pipeline/diffusion_engine.cpp
+@@ -946,6 +946,19 @@ bool StableDiffusionGGML::init(const sd_ctx_params_t* sd_ctx_params) {
+             return false;
+         }
+     }
++    int64_t max_ram_bytes = 0;
++    {
++        const std::string text = trim(SAFE_STR(sd_ctx_params->max_ram));
++        if (!text.empty()) {
++            char* end       = nullptr;
++            const double gb = std::strtod(text.c_str(), &end);
++            if (end == text.c_str() || *end != '\0' || gb < 0) {
++                LOG_ERROR("--max-ram expects a number of GiB, got '%s'", text.c_str());
++                return false;
++            }
++            max_ram_bytes = (int64_t)(gb * 1024.0 * 1024.0 * 1024.0);
++        }
++    }
+ 
+     std::string rpc_servers_spec = SAFE_STR(sd_ctx_params->rpc_servers);
+     add_rpc_devices(rpc_servers_spec);
+@@ -979,14 +992,23 @@ bool StableDiffusionGGML::init(const sd_ctx_params_t* sd_ctx_params) {
+     }
+ 
+     if (auto_fit_enabled) {
++        int64_t ram_left = -1;
+         if (!sd::backend_fit::derive_backend_specs(model_loader,
+                                                    sd_type_to_ggml_type(sd_ctx_params->wtype),
+                                                    enable_mmap,
++                                                   max_ram_bytes,
+                                                    max_vram_assignment,
+                                                    backend_spec,
+-                                                   params_backend_spec)) {
++                                                   params_backend_spec,
++                                                   &ram_left)) {
+             return false;
+         }
++        // What the plan left of the RAM budget may hold mapped pages between steps.
++        if (ram_left >= 0) {
++            model_manager->set_kept_mapped_budget(ram_left);
++        }
++    } else if (max_ram_bytes > 0) {
++        model_manager->set_kept_mapped_budget(max_ram_bytes);
+     }
+ 
+     if (!init_backend()) {
+diff --git a/src/stable-diffusion.cpp b/src/stable-diffusion.cpp
+index 4a7af2a2..0d61c9df 100644
+--- a/src/stable-diffusion.cpp
++++ b/src/stable-diffusion.cpp
+@@ -388,6 +388,7 @@ void sd_ctx_params_init(sd_ctx_params_t* sd_ctx_params) {
+     sd_ctx_params->prediction                = PREDICTION_COUNT;
+     sd_ctx_params->lora_apply_mode           = LORA_APPLY_AUTO;
+     sd_ctx_params->max_vram                  = nullptr;
++    sd_ctx_params->max_ram                   = nullptr;
+     sd_ctx_params->disable_prefetch          = false;
+     sd_ctx_params->disable_segmented_compute = false;
+     sd_ctx_params->batched_cfg               = true;

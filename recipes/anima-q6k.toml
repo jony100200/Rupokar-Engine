@@ -1,0 +1,129 @@
+name = "Anima base v1.0 (Q6_K)"
+roles = ["draft", "anime"]
+# A flow model: its largest sigma is 1.0.
+sigma_max = 1.0
+
+# Each file is an exact path under a model folder, or patterns tried in order
+# (`*` within a folder name, `**` across folders), so a moved file is still found.
+[files]
+diffusion-model = [
+    "unet/anima-base-v1.0-Q6_K.gguf",
+    "**/anima-base-v1.0-Q6_K.gguf",
+    "**/anima*base*Q6_K*.gguf",
+]
+llm = [
+    "text_encoders/Anima/qwen_3_06b_base.safetensors",
+    "**/qwen_3_06b_base*.safetensors",
+]
+vae = [
+    "vae/qwen_image_vae.safetensors",
+    "**/qwen_image_vae*.safetensors",
+]
+
+[generate]
+steps = 30
+cfg_scale = 4.0
+sampler = "euler"
+width = 768
+height = 768
+flash_attention = true
+
+# warm_s = sampling time of the second image. vram_gb = rise over the idle card.
+# ram_gb = free system RAM the run needs (approximate).
+
+[[measured]]
+date = "2026-11-10"
+card = "RTX 4060 Ti 16 GB"
+gpu_match = "RTX 4060 Ti"
+backend = "cuda"
+engine = "stable-diffusion.cpp a3c49b13 + Rupokar patches"
+budget_gb = 16
+warm_s = 18.4
+vram_gb = 4.7
+ram_gb = 1.0
+label = "Supported"
+
+[[measured]]
+date = "2026-11-10"
+card = "RTX 4060 Ti 16 GB"
+gpu_match = "RTX 4060 Ti"
+backend = "cuda"
+engine = "stable-diffusion.cpp a3c49b13 + Rupokar patches"
+budget_gb = 8
+warm_s = 18.6
+vram_gb = 4.7
+ram_gb = 1.0
+label = "Supported"
+
+[[measured]]
+date = "2026-11-10"
+card = "RTX 4060 Ti 16 GB"
+gpu_match = "RTX 4060 Ti"
+backend = "cuda"
+engine = "stable-diffusion.cpp a3c49b13 + Rupokar patches"
+budget_gb = 4
+warm_s = 18.7
+vram_gb = 3.6
+ram_gb = 2.0
+label = "Supported"
+
+[[measured]]
+date = "2026-11-10"
+card = "RTX 4060 Ti 16 GB"
+gpu_match = "RTX 4060 Ti"
+backend = "cuda"
+engine = "stable-diffusion.cpp a3c49b13 + Rupokar patches"
+budget_gb = 2
+warm_s = 19.8
+vram_gb = 2.1
+ram_gb = 3.0
+label = "Supported"
+
+[[measured]]
+date = "2026-11-10"
+card = "Arc Pro B60 24 GB"
+gpu_match = "Arc"
+backend = "vulkan"
+engine = "stable-diffusion.cpp a3c49b13 + Rupokar patches"
+budget_gb = 16
+warm_s = 35.9
+vram_gb = 6.5
+ram_gb = 3.0
+label = "Slow but works"
+
+[[measured]]
+date = "2026-11-10"
+card = "Arc Pro B60 24 GB"
+gpu_match = "Arc"
+backend = "vulkan"
+engine = "stable-diffusion.cpp a3c49b13 + Rupokar patches"
+budget_gb = 8
+warm_s = 35.9
+vram_gb = 6.5
+ram_gb = 3.0
+label = "Slow but works"
+
+[[measured]]
+date = "2026-11-10"
+card = "Arc Pro B60 24 GB"
+gpu_match = "Arc"
+backend = "vulkan"
+engine = "stable-diffusion.cpp a3c49b13 + Rupokar patches"
+budget_gb = 4
+warm_s = 35.5
+vram_gb = 3.7
+ram_gb = 4.5
+label = "Slow but works"
+
+# 6 GB budget on a 16 GB card. Peak engine working set 1.0 GB. 1024 x 1024: 36.8 s, 6.0 GB.
+[[measured]]
+date = "2026-11-10"
+card = "RTX 4060 Ti 16 GB"
+gpu_match = "RTX 4060 Ti"
+backend = "cuda"
+engine = "stable-diffusion.cpp a3c49b13 + Rupokar patches 0001-0007"
+budget_gb = 6
+warm_s = 18.4
+vram_gb = 4.7
+ram_gb = 1.0
+label = "Supported"

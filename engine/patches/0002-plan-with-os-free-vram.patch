@@ -1,0 +1,310 @@
+core : plan with the OS free-VRAM reading when it is lower than the backend's
+
+Under Windows WDDM cudaMemGetInfo reports memory the driver could page in,
+so a card mostly held by another process still looks free. auto-fit then
+keeps every component resident and the job spills into shared memory.
+All free-memory queries now go through sd_backend_dev_memory(), which takes
+the minimum of the backend value and NVML (matched by PCI bus id).
+SD_DISABLE_OS_VRAM_PROBE=1 restores the old behaviour.
+
+Measured, anima Q6_K 768x768 30 steps, RTX 4060 Ti, 11 GiB held by another
+process: sampling 50.18 s -> 19.99 s, output pixel-identical. Idle card:
+18.69/19.81 s off vs 19.25/19.15 s on (noise).
+
+
+
+diff --git a/src/core/backend_fit.cpp b/src/core/backend_fit.cpp
+index 120cbe42..76a351cf 100644
+--- a/src/core/backend_fit.cpp
++++ b/src/core/backend_fit.cpp
+@@ -1,3 +1,4 @@
++#include "core/device_memory.h"
+ #include "backend_fit.h"
+ 
+ #include <algorithm>
+@@ -143,7 +144,7 @@ namespace sd::backend_fit {
+             device.description = ggml_backend_dev_description(dev);
+             device.type        = type;
+             size_t free_bytes = 0, total_bytes = 0;
+-            ggml_backend_dev_memory(dev, &free_bytes, &total_bytes);
++            sd_backend_dev_memory(dev, &free_bytes, &total_bytes);
+             device.free_bytes = (int64_t)free_bytes;
+ 
+             float gib = budgets.default_gib;
+diff --git a/src/core/device_memory.cpp b/src/core/device_memory.cpp
+new file mode 100644
+index 00000000..0bd697aa
+--- /dev/null
++++ b/src/core/device_memory.cpp
+@@ -0,0 +1,160 @@
++#include "core/device_memory.h"
++
++#include <cstdlib>
++#include <cstring>
++#include <mutex>
++#include <set>
++#include <string>
++
++#include "core/util.h"
++
++#if defined(_WIN32)
++#ifndef WIN32_LEAN_AND_MEAN
++#define WIN32_LEAN_AND_MEAN
++#endif
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#include <windows.h>
++#else
++#include <dlfcn.h>
++#endif
++
++namespace {
++
++    struct NvmlMemory {
++        unsigned long long total;
++        unsigned long long free;
++        unsigned long long used;
++    };
++
++    using NvmlDevice = void*;
++
++    struct Nvml {
++        bool available                                         = false;
++        int (*init)()                                          = nullptr;
++        int (*device_count)(unsigned int*)                     = nullptr;
++        int (*handle_by_index)(unsigned int, NvmlDevice*)      = nullptr;
++        int (*handle_by_pci_bus_id)(const char*, NvmlDevice*)  = nullptr;
++        int (*memory_info)(NvmlDevice, NvmlMemory*)            = nullptr;
++    };
++
++    void* load_symbol(void* library, const char* name) {
++#if defined(_WIN32)
++        return reinterpret_cast<void*>(GetProcAddress(static_cast<HMODULE>(library), name));
++#else
++        return dlsym(library, name);
++#endif
++    }
++
++    const Nvml& nvml() {
++        static Nvml instance;
++        static std::once_flag once;
++        std::call_once(once, []() {
++#if defined(_WIN32)
++            void* library = LoadLibraryExA("nvml.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
++#else
++            void* library = dlopen("libnvidia-ml.so.1", RTLD_LAZY | RTLD_LOCAL);
++#endif
++            if (library == nullptr) {
++                return;
++            }
++            instance.init                 = reinterpret_cast<int (*)()>(load_symbol(library, "nvmlInit_v2"));
++            instance.device_count         = reinterpret_cast<int (*)(unsigned int*)>(load_symbol(library, "nvmlDeviceGetCount_v2"));
++            instance.handle_by_index      = reinterpret_cast<int (*)(unsigned int, NvmlDevice*)>(load_symbol(library, "nvmlDeviceGetHandleByIndex_v2"));
++            instance.handle_by_pci_bus_id = reinterpret_cast<int (*)(const char*, NvmlDevice*)>(load_symbol(library, "nvmlDeviceGetHandleByPciBusId_v2"));
++            instance.memory_info          = reinterpret_cast<int (*)(NvmlDevice, NvmlMemory*)>(load_symbol(library, "nvmlDeviceGetMemoryInfo"));
++            if (instance.init == nullptr || instance.device_count == nullptr || instance.handle_by_index == nullptr ||
++                instance.memory_info == nullptr) {
++                return;
++            }
++            // The library stays loaded and initialized for the life of the process.
++            instance.available = instance.init() == 0;
++        });
++        return instance;
++    }
++
++    bool is_nvidia_device(ggml_backend_dev_t dev) {
++        const char* name        = ggml_backend_dev_name(dev);
++        const char* description = ggml_backend_dev_description(dev);
++        if (name != nullptr && std::strncmp(name, "CUDA", 4) == 0) {
++            return true;
++        }
++        return description != nullptr && std::strstr(description, "NVIDIA") != nullptr;
++    }
++
++    // Returns false when no independent reading is available for this device.
++    bool os_device_memory(ggml_backend_dev_t dev, size_t backend_total, size_t* free_bytes) {
++        if (!is_nvidia_device(dev)) {
++            return false;
++        }
++        const Nvml& api = nvml();
++        if (!api.available) {
++            return false;
++        }
++
++        ggml_backend_dev_props props;
++        ggml_backend_dev_get_props(dev, &props);
++
++        NvmlDevice handle = nullptr;
++        bool found        = false;
++        if (props.device_id != nullptr && api.handle_by_pci_bus_id != nullptr) {
++            found = api.handle_by_pci_bus_id(props.device_id, &handle) == 0;
++        }
++        if (!found) {
++            // Without a PCI id only an unambiguous match is trusted.
++            unsigned int count = 0;
++            if (api.device_count(&count) != 0 || count != 1 || api.handle_by_index(0, &handle) != 0) {
++                return false;
++            }
++        }
++
++        NvmlMemory memory{};
++        if (api.memory_info(handle, &memory) != 0 || memory.total == 0) {
++            return false;
++        }
++        // Guard against matching a different card: totals must agree within 5%.
++        const unsigned long long total = static_cast<unsigned long long>(backend_total);
++        const unsigned long long diff  = memory.total > total ? memory.total - total : total - memory.total;
++        if (total != 0 && diff > total / 20) {
++            return false;
++        }
++        *free_bytes = static_cast<size_t>(memory.free);
++        return true;
++    }
++
++}  // namespace
++
++void sd_backend_dev_memory(ggml_backend_dev_t dev, size_t* free_bytes, size_t* total_bytes) {
++    size_t backend_free = 0, backend_total = 0;
++    ggml_backend_dev_memory(dev, &backend_free, &backend_total);
++
++    size_t free_result = backend_free;
++    const char* off    = std::getenv("SD_DISABLE_OS_VRAM_PROBE");
++    if (dev != nullptr && !(off != nullptr && off[0] != '\0' && off[0] != '0')) {
++        size_t os_free = 0;
++        if (os_device_memory(dev, backend_total, &os_free) && os_free < backend_free) {
++            constexpr size_t report_threshold = 1024ull * 1024 * 1024;
++            if (backend_free - os_free > report_threshold) {
++                static std::mutex mutex;
++                static std::set<std::string> reported;
++                std::lock_guard<std::mutex> lock(mutex);
++                if (reported.insert(ggml_backend_dev_name(dev)).second) {
++                    LOG_WARN("%s: backend reports %.0f MiB free but the OS reports %.0f MiB; planning with the smaller value "
++                             "(another process is holding device memory)",
++                             ggml_backend_dev_name(dev),
++                             backend_free / 1024.0 / 1024.0,
++                             os_free / 1024.0 / 1024.0);
++                }
++            }
++            free_result = os_free;
++        }
++    }
++
++    if (free_bytes != nullptr) {
++        *free_bytes = free_result;
++    }
++    if (total_bytes != nullptr) {
++        *total_bytes = backend_total;
++    }
++}
+diff --git a/src/core/device_memory.h b/src/core/device_memory.h
+new file mode 100644
+index 00000000..600b03f4
+--- /dev/null
++++ b/src/core/device_memory.h
+@@ -0,0 +1,15 @@
++#ifndef __SD_CORE_DEVICE_MEMORY_H__
++#define __SD_CORE_DEVICE_MEMORY_H__
++
++#include <cstddef>
++
++#include "ggml-backend.h"
++
++// Free/total device memory for planning. Under Windows WDDM the CUDA runtime
++// reports memory the driver could page in, not memory that is unused, so a card
++// mostly held by another process still looks free. Where an independent
++// OS-level reading exists, the smaller free value is returned.
++// Set SD_DISABLE_OS_VRAM_PROBE=1 to get the backend's own number unchanged.
++void sd_backend_dev_memory(ggml_backend_dev_t dev, size_t* free_bytes, size_t* total_bytes);
++
++#endif  // __SD_CORE_DEVICE_MEMORY_H__
+diff --git a/src/core/ggml_graph_cut.cpp b/src/core/ggml_graph_cut.cpp
+index fc6d8c63..620acf75 100644
+--- a/src/core/ggml_graph_cut.cpp
++++ b/src/core/ggml_graph_cut.cpp
+@@ -1,3 +1,4 @@
++#include "core/device_memory.h"
+ #include "core/ggml_graph_cut.h"
+ 
+ #include <algorithm>
+@@ -248,7 +249,7 @@ namespace sd::ggml_graph_cut {
+ 
+         size_t free_vram  = 0;
+         size_t total_vram = 0;
+-        ggml_backend_dev_memory(dev, &free_vram, &total_vram);
++        sd_backend_dev_memory(dev, &free_vram, &total_vram);
+         size_t spare_bytes = static_cast<size_t>(MAX_VRAM_BYTES_PER_GIB * spare_vram);
+ 
+         if (free_vram <= spare_bytes) {
+diff --git a/src/core/layer_split_partition.cpp b/src/core/layer_split_partition.cpp
+index 67b92ee4..81e32e85 100644
+--- a/src/core/layer_split_partition.cpp
++++ b/src/core/layer_split_partition.cpp
+@@ -1,3 +1,4 @@
++#include "core/device_memory.h"
+ #include "core/layer_split_partition.h"
+ 
+ #include <algorithm>
+@@ -85,7 +86,7 @@ namespace sd {
+             ggml_backend_dev_t dev = ggml_backend_get_device(backends[i]);
+             size_t free_bytes = 0, total_bytes = 0;
+             if (dev != nullptr) {
+-                ggml_backend_dev_memory(dev, &free_bytes, &total_bytes);
++                sd_backend_dev_memory(dev, &free_bytes, &total_bytes);
+             }
+             if (free_bytes > 0) {
+                 capacities[i] = std::max<int64_t>((int64_t)free_bytes - compute_headroom_bytes, 0);
+diff --git a/src/core/probe/backend_probe.cpp b/src/core/probe/backend_probe.cpp
+index 57a90ad6..085764be 100644
+--- a/src/core/probe/backend_probe.cpp
++++ b/src/core/probe/backend_probe.cpp
+@@ -1,3 +1,4 @@
++#include "core/device_memory.h"
+ #include "core/probe/backend_probe.h"
+ 
+ #include <algorithm>
+@@ -116,7 +117,7 @@ BackendProbeResult sd_run_backend_probe(ggml_backend_t backend,
+         auto dev = ggml_backend_get_device(backend);
+         if (dev != nullptr && !sd_backend_is_cpu(backend)) {
+             size_t free_bytes = 0, total_bytes = 0;
+-            ggml_backend_dev_memory(dev, &free_bytes, &total_bytes);
++            sd_backend_dev_memory(dev, &free_bytes, &total_bytes);
+             if (free_bytes > total_bytes || free_bytes < options.min_free_device_bytes) {
+                 result.error = "insufficient probe memory";
+                 return result;
+diff --git a/src/model_manager.cpp b/src/model_manager.cpp
+index 8b618279..838ec219 100644
+--- a/src/model_manager.cpp
++++ b/src/model_manager.cpp
+@@ -1,3 +1,4 @@
++#include "core/device_memory.h"
+ #include "model_manager.h"
+ 
+ #include <algorithm>
+@@ -1784,7 +1785,7 @@ ModelManager::CapacityCheck ModelManager::check_capacity(
+             return SIZE_MAX;
+         }
+         size_t free_bytes = 0, total_bytes = 0;
+-        ggml_backend_dev_memory(device, &free_bytes, &total_bytes);
++        sd_backend_dev_memory(device, &free_bytes, &total_bytes);
+         const size_t weights_resident = compute_backend_resident_bytes(backend);
+         const size_t other_runtime    = other_runtime_resident_bytes(request.owner_id, backend);
+         const size_t resident         = add(weights_resident, add(other_runtime, request.runtime_resident_bytes));
+diff --git a/src/pipeline/diffusion_engine.cpp b/src/pipeline/diffusion_engine.cpp
+index b49ef28c..dc2f8231 100644
+--- a/src/pipeline/diffusion_engine.cpp
++++ b/src/pipeline/diffusion_engine.cpp
+@@ -1,3 +1,4 @@
++#include "core/device_memory.h"
+ #include "diffusion_engine.h"
+ 
+ #include <algorithm>
+@@ -415,7 +416,7 @@ bool StableDiffusionGGML::register_row_split_runner_params(ModelComponent compon
+             return fall_back_to_layer_split("devices span different backend registries");
+         }
+         size_t free_bytes = 0, total_bytes = 0;
+-        ggml_backend_dev_memory(dev, &free_bytes, &total_bytes);
++        sd_backend_dev_memory(dev, &free_bytes, &total_bytes);
+         int64_t usable_bytes    = std::max<int64_t>((int64_t)free_bytes - compute_headroom_bytes,
+                                                     (int64_t)free_bytes / 8);
+         tensor_split[reg_index] = usable_bytes > 0 ? (float)((double)usable_bytes / (1024.0 * 1024.0)) : 1.0f;

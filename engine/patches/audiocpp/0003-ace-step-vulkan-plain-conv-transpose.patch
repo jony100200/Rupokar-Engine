@@ -1,0 +1,28 @@
+ace_step : no col2im transposed conv on Vulkan
+
+The VAE decoder switches to a col2im transposed conv for chunked decodes
+(more than 512 latent frames). On Vulkan its dispatch exceeds the device
+work-group count limit (65535 on Intel Arc) and ggml aborts. Vulkan keeps
+the plain transposed conv, which decodes the same chunks.
+
+Verified: Arc B60, 60 s text2music. Before: GGML_ASSERT on
+maxComputeWorkGroupCount in the VAE decode. After: 60 s decoded in 5.4 s.
+
+
+diff --git a/src/models/ace_step/vae_decoder.cpp b/src/models/ace_step/vae_decoder.cpp
+index a326dc4..677be79 100644
+--- a/src/models/ace_step/vae_decoder.cpp
++++ b/src/models/ace_step/vae_decoder.cpp
+@@ -816,8 +816,12 @@ public:
+         const int64_t kChunkFrames = decode_chunk_frames(backend_type_, latents.frames);
+         const int64_t kChunkOverlapFrames = decode_chunk_overlap_frames(backend_type_, latents.frames);
+         const int64_t frame_factor = audio_frames_per_latent(config);
++        // Vulkan stops on the col2im transposed conv over a long chunk: its dispatch
++        // exceeds the device's work-group count limit (65535 on Intel Arc). The
++        // plain transposed conv decodes the same chunks there.
+         const bool use_col2im_conv_transpose =
+             !core::uses_host_graph_plan(backend_type_) &&
++            backend_type_ != core::BackendType::Vulkan &&
+             latents.frames > decode_direct_frame_limit(backend_type_);
+         engine::debug::trace_log_scalar("ace_step.vae.decode.chunk_frames", kChunkFrames);
+         engine::debug::trace_log_scalar("ace_step.vae.decode.overlap_frames", kChunkOverlapFrames);

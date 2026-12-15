@@ -1,0 +1,39 @@
+name = "ACE-Step 1.5 Turbo (Q6_K), music"
+roles = ["music"]
+tasks = ["music"]
+
+# `model` is an audio.cpp package: configs, tokenizers and a model spec whose tensor
+# sources read the ComfyUI files below where they are (no converted copy).
+# The other entries are listed so a missing file is reported before a job starts.
+[files]
+model = ["audiocpp/ACE-Step1.5-comfy/ace_step.json", "**/ACE-Step1.5-comfy/ace_step.json"]
+dit = ["diffusion_models/AceStep/acestep-v15-turbo-Q6_K.gguf", "**/acestep-v15-turbo-Q6_K.gguf"]
+lm = ["text_encoders/qwen_1.7b_ace15.safetensors", "**/qwen_1.7b_ace15.safetensors"]
+text-encoder = ["text_encoders/qwen_0.6b_ace15.safetensors", "**/qwen_0.6b_ace15.safetensors"]
+vae = ["vae/ace_1.5_vae.safetensors", "**/ace_1.5_vae.safetensors"]
+
+# Turbo is guidance-distilled: 8 steps, no CFG.
+[generate]
+steps = 8
+cfg_scale = 1.0
+sampler = "euler"
+
+[audio]
+family = "ace_step"
+route = "text2music"
+seconds = 30.0
+instrumental_lyrics = "[Instrumental]"
+
+# warm_s = wall time for a minute of music from a cold process (audio.cpp loads per job; about 15 s of it is loading).
+# vram_gb = rise over the idle card. ram_gb = free RAM the load takes (the planner LM is read as bf16).
+[[measured]]
+date = "2026-11-12"
+card = "Arc Pro B60 24 GB"
+gpu_match = "Arc"
+backend = "audiocpp-vulkan"
+engine = "audio.cpp 3ce15a6 + Rupokar patches 0001-0003 (0004 changes only the output level)"
+budget_gb = 16
+warm_s = 30.6
+vram_gb = 3.6
+ram_gb = 7.0
+label = "Supported"

@@ -1,0 +1,83 @@
+easycache : fall through to full compute when cached reuse fails
+
+A failed apply_condition_cache_diff used to count as a skipped step and
+leave the output unset. Reuse now succeeds only after the cached
+transformation is applied; malformed anchor output resets the history.
+
+Verified: anima Q6_K 768x768 30 steps easycache, output pixel-identical
+before and after, same sampling time.
+
+
+
+diff --git a/src/runtime/easycache.hpp b/src/runtime/easycache.hpp
+index bae9f305..de1eea63 100644
+--- a/src/runtime/easycache.hpp
++++ b/src/runtime/easycache.hpp
+@@ -135,12 +135,12 @@ struct EasyCacheState {
+         sd::store_condition_cache_diff(&entry.diff, input, output);
+     }
+ 
+-    void apply_cache(const void* cond, const sd::Tensor<float>& input, sd::Tensor<float>* output) {
++    bool apply_cache(const void* cond, const sd::Tensor<float>& input, sd::Tensor<float>* output) {
+         auto it = cache_diffs.find(cond);
+         if (it == cache_diffs.end() || it->second.diff.empty()) {
+-            return;
++            return false;
+         }
+-        sd::apply_condition_cache_diff(it->second.diff, input, output);
++        return sd::apply_condition_cache_diff(it->second.diff, input, output);
+     }
+ 
+     bool before_condition(const void* cond,
+@@ -148,7 +148,7 @@ struct EasyCacheState {
+                           sd::Tensor<float>* output,
+                           float sigma,
+                           int step_index) {
+-        if (!enabled() || step_index < 0 || output == nullptr) {
++        if (!enabled() || step_index < 0 || cond == nullptr || output == nullptr || input.empty()) {
+             return false;
+         }
+         if (step_index != current_step_index) {
+@@ -164,8 +164,7 @@ struct EasyCacheState {
+         bool is_anchor = (cond == anchor_condition);
+         if (skip_current_step) {
+             if (has_cache(cond)) {
+-                apply_cache(cond, input, output);
+-                return true;
++                return apply_cache(cond, input, output);
+             }
+             return false;
+         }
+@@ -193,9 +192,12 @@ struct EasyCacheState {
+             float approx_output_change_rate = (relative_transformation_rate * last_input_change) / output_prev_norm;
+             cumulative_change_rate += approx_output_change_rate;
+             if (cumulative_change_rate < config.reuse_threshold) {
++                if (!apply_cache(cond, input, output)) {
++                    cumulative_change_rate = 0.0f;
++                    return false;
++                }
+                 skip_current_step = true;
+                 total_steps_skipped++;
+-                apply_cache(cond, input, output);
+                 return true;
+             } else {
+                 cumulative_change_rate = 0.0f;
+@@ -209,6 +211,18 @@ struct EasyCacheState {
+         if (!step_is_active()) {
+             return;
+         }
++        if (cond == nullptr) {
++            return;
++        }
++        if (input.empty() || output.empty() || input.numel() != output.numel()) {
++            // Invalid anchor history cannot drive another condition's reuse.
++            if (cond == anchor_condition) {
++                reset_runtime();
++            } else {
++                cache_diffs.erase(cond);
++            }
++            return;
++        }
+         update_cache(cond, input, output);
+         if (cond != anchor_condition) {
+             return;

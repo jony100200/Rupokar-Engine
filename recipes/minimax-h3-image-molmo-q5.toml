@@ -1,0 +1,51 @@
+name = "MiniMax H3 Image (Q5, Molmo2 encoder)"
+roles = ["quality"]
+# The H3 image DiT with the Molmo2-8B encoder and its calibrated projection
+# instead of the 32B Qwen3-VL encoder: a 4.7 GB encoder that fits on the card.
+# Reference pictures reach the DiT through the VAE; Molmo2 sees only their labels.
+sigma_max = 1.0
+tasks = ["txt2img"]
+
+[files]
+diffusion-model = [
+    "diffusion_models/MiniMax-H3-Image-Ojon-Q5.gguf",
+    "**/MiniMax-H3-Image-Ojon-Q5.gguf",
+    "**/MiniMax*H3*Image*Q5*.gguf",
+]
+llm = [
+    "text_encoders/Molmo2-8B-H3Encoder-Ojon-Q6_K.gguf",
+    "**/Molmo2-8B-H3Encoder-Ojon-Q6_K.gguf",
+    "**/Molmo2*H3Encoder*.gguf",
+]
+vae = [
+    "vae/minimax_h3_image_vae_fp16.safetensors",
+    "**/minimax_h3_image_vae_fp16.safetensors",
+    "**/minimax_h3_image_vae*.safetensors",
+]
+
+[generate]
+steps = 6
+cfg_scale = 1.0
+sampler = "euler"
+width = 1024
+height = 1024
+
+# warm_s = sampling time of the second image. vram_gb = rise over the idle card.
+# ram_gb = free system RAM the run needs (approximate).
+
+# 1024 x 1024, 6 steps, `rupokar bench` at an 18 GB budget, same prompt and seed as a
+# bench of minimax-h3-image-q5 (32B encoder on the CPU): warm 14.1 s vs 14.05 s, peak
+# engine RAM 1.5 GB vs 16.2 GB, lowest free RAM 15.0 GB vs 1.7 GB. A new prompt encodes in
+# 5.5-7 s through sd-server (32B: 7-19 s); most of it is the 4.4 GB encoder upload.
+[[measured]]
+date = "2026-11-19"
+card = "Arc Pro B60 24 GB"
+gpu_match = "Arc"
+backend = "vulkan"
+engine = "stable-diffusion.cpp ks/molmo-h3-encoder c0904f6a (candidate 5b214fee + Molmo2 H3 encoder)"
+budget_gb = 18
+warm_s = 14.1
+vram_gb = 14.8
+ram_gb = 2.0
+label = "Supported"
+engine_args = ["--mmap"]

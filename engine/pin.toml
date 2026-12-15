@@ -1,0 +1,33 @@
+# The engine Rupokar is built from. Apply the patches in order on top of the pin.
+[stable-diffusion-cpp]
+repo = "https://github.com/leejet/stable-diffusion.cpp"
+commit = "a3c49b13be5a64a0b4da2b576af3a17e8ae1ccbf"
+date = "2026-11-10"
+
+[ggml]
+repo = "https://github.com/leejet/ggml"
+commit = "d803c238f67915fb825a9aa4df27b99356d51597"
+
+[build]
+cuda = "cmake -S . -B build-cuda -DSD_CUDA=ON && cmake --build build-cuda --config Release --target sd-cli sd-server"
+vulkan = "cmake -S . -B build-vulkan -DSD_VULKAN=ON && cmake --build build-vulkan --config Release --target sd-cli sd-server"
+
+[trellis2-c]
+# Native TRELLIS.2 / Pixal3D (ggml, no Python). Built from a fresh recursive clone of the pin with patches/trellis2-c/*.patch applied in order.
+repo = "https://github.com/Wimacs/trellis2.c"
+commit = "9eb6a9507387b0d4513641d76e0ff41efd6dc2d2"
+date = "2026-10-23"
+
+[trellis2-c.build]
+# Run from a VS 2022 developer shell. CUDA arch 89 = RTX 4060 Ti. The CUDA flag is needed with CUDA 13.3 headers.
+cuda = 'cmake -S . -B build-win -G "Visual Studio 17 2022" -A x64 -DTRELLIS2_C_BACKEND=cuda -DCMAKE_CUDA_ARCHITECTURES=89 "-DCMAKE_CUDA_FLAGS=-Xcompiler=/Zc:preprocessor" -DTRELLIS2_C_BUILD_RAYLIB_VIEWER=OFF -DTRELLIS2_C_BUILD_TESTS=OFF && cmake --build build-win --config Release --parallel 2'
+vulkan = 'cmake -S . -B build-win-vulkan -G "Visual Studio 17 2022" -A x64 -DTRELLIS2_C_BACKEND=vulkan -DTRELLIS2_C_BUILD_RAYLIB_VIEWER=OFF -DTRELLIS2_C_BUILD_TESTS=OFF && cmake --build build-win-vulkan --config Release --parallel 2'
+# Music. Apply patches/audiocpp/ in order on top of this commit.
+[audio-cpp]
+repo = "https://github.com/0xShug0/audio.cpp"
+commit = "3ce15a68d168e3c4c8b1ca013a1699390dc67915"
+patches = "patches/audiocpp"
+
+[audio-cpp.build]
+vulkan = "cmake -S . -B build-vulkan -DENGINE_ENABLE_VULKAN=ON -DAUDIOCPP_MODEL_SET=custom -DAUDIOCPP_MODELS=ace_step -DCMAKE_C_FLAGS=-DGGML_MAX_NAME=128 -DCMAKE_CXX_FLAGS=-DGGML_MAX_NAME=128 && cmake --build build-vulkan --config Release --target audiocpp_cli audiocpp_gguf"
+cuda = "cmake -S . -B build-cuda -DENGINE_ENABLE_CUDA=ON -DAUDIOCPP_MODEL_SET=custom -DAUDIOCPP_MODELS=ace_step -DCMAKE_C_FLAGS=-DGGML_MAX_NAME=128 -DCMAKE_CXX_FLAGS=-DGGML_MAX_NAME=128 && cmake --build build-cuda --config Release --target audiocpp_cli audiocpp_gguf"

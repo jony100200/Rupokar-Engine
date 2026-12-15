@@ -1,0 +1,356 @@
+loader : load ComfyUI NVFP4 safetensors
+
+Reads `_quantization_metadata` into the per-module quant configs, keeps the
+U8 `<module>.weight` as one GGML_TYPE_NVFP4 tensor and builds block_nvfp4 at
+read time from the packed values and the F8_E4M3 `weight_scale` companion
+(un-tiling the cuBLAS scale layout and regrouping nibbles to ggml's order);
+`weight_scale_2` becomes the scalar `<module>.weight_scale`.
+Measured on krea2_turbo_nvfp4 (CUDA, 768x768, 8 steps): before, abort at
+ggml_block.hpp:182 (weight_scale assert); after, 256 nvfp4 tensors load and
+both images render the prompt (warm sampling 12.64s, PSNR 31.13 dB against
+the Q5_K_M image of the same seed). Anima Q6_K output is pixel-identical.
+
+
+
+diff --git a/src/model_io/safetensors_io.cpp b/src/model_io/safetensors_io.cpp
+index 05860626..ad47da90 100644
+--- a/src/model_io/safetensors_io.cpp
++++ b/src/model_io/safetensors_io.cpp
+@@ -114,6 +114,18 @@ struct ComfyQuantConfig {
+     int weight_group_size = 0;
+ };
+ 
++static void parse_comfy_quant_config(const nlohmann::json& json, ComfyQuantConfig& config) {
++    config.format            = json.value("format", "");
++    config.convrot           = json.value("convrot", false);
++    config.group_size        = json.value("convrot_groupsize", 0);
++    config.weight_group_size = json.value("group_size", 0);
++    if (config.format == "convrot_w4a4" || config.format == "asym_w4a8_int8") {
++        // Packed W4 formats imply rotation, including exports without the INT8 convrot flag.
++        config.convrot    = true;
++        config.group_size = json.value("convrot_groupsize", 256);
++    }
++}
++
+ static bool read_comfy_quant_config(std::ifstream& file,
+                                     const std::string& file_path,
+                                     const std::string& tensor_name,
+@@ -137,16 +149,7 @@ static bool read_comfy_quant_config(std::ifstream& file,
+     }
+ 
+     try {
+-        const nlohmann::json json = nlohmann::json::parse(data.data(), data.data() + size);
+-        config.format             = json.value("format", "");
+-        config.convrot            = json.value("convrot", false);
+-        config.group_size         = json.value("convrot_groupsize", 0);
+-        config.weight_group_size  = json.value("group_size", 0);
+-        if (config.format == "convrot_w4a4" || config.format == "asym_w4a8_int8") {
+-            // Packed W4 formats imply rotation, including exports without the INT8 convrot flag.
+-            config.convrot    = true;
+-            config.group_size = json.value("convrot_groupsize", 256);
+-        }
++        parse_comfy_quant_config(nlohmann::json::parse(data.data(), data.data() + size), config);
+     } catch (const std::exception&) {
+         set_error(error, "parsing ComfyUI quantization metadata tensor failed: '" + tensor_name + "'");
+         return false;
+@@ -254,6 +257,41 @@ bool read_safetensors_file(const std::string& file_path,
+         comfy_quant_configs.emplace(module_name, std::move(config));
+     }
+ 
++    // NVFP4 exports declare formats once in the file metadata instead of per-module tensors.
++    auto metadata_item = header_.find("__metadata__");
++    if (metadata_item != header_.end() && metadata_item->is_object()) {
++        auto quant_item = metadata_item->find("_quantization_metadata");
++        if (quant_item != metadata_item->end() && quant_item->is_string()) {
++            try {
++                const nlohmann::json quant_json = nlohmann::json::parse(quant_item->get<std::string>());
++                auto layers                     = quant_json.find("layers");
++                if (layers != quant_json.end() && layers->is_object()) {
++                    for (const auto& layer : layers->items()) {
++                        ComfyQuantConfig config;
++                        parse_comfy_quant_config(layer.value(), config);
++#ifdef SD_USE_UPSTREAM_GGML
++                        if (config.format == "int8_tensorwise" || config.format == "convrot_w4a4" || config.format == "asym_w4a8_int8") {
++                            set_error(error, "ComfyUI INT8/packed INT4 is not supported by this ggml build (module '" + layer.key() + "')");
++                            return false;
++                        }
++#endif
++                        comfy_quant_configs.emplace(layer.key(), std::move(config));
++                    }
++                }
++            } catch (const std::exception&) {
++                set_error(error, "parsing _quantization_metadata failed: '" + file_path + "'");
++                return false;
++            }
++        }
++    }
++
++    auto is_split_nvfp4 = [&](const std::string& module_name) {
++        auto config = comfy_quant_configs.find(module_name);
++        auto weight = header_.find(module_name + ".weight");
++        return config != comfy_quant_configs.end() && config->second.format == "nvfp4" &&
++               weight != header_.end() && weight->is_object() && weight->value("dtype", "") == "U8";
++    };
++
+     tensor_storages.clear();
+     for (auto& item : header_.items()) {
+         std::string name           = item.key();
+@@ -282,7 +320,9 @@ bool read_safetensors_file(const std::string& file_path,
+         if (tensor_names != nullptr) {
+             tensor_names->insert(name);
+         }
+-        if (dtype == "U8") {
++        const bool is_nvfp4_weight = dtype == "U8" && ends_with(name, ".weight") &&
++                                     is_split_nvfp4(name.substr(0, name.size() - std::string(".weight").size()));
++        if (dtype == "U8" && !is_nvfp4_weight) {
+             uint64_t bytes = 1;
+             for (const auto& dimension : shape) {
+                 const int64_t size = dimension.get<int64_t>();
+@@ -299,7 +339,7 @@ bool read_safetensors_file(const std::string& file_path,
+             continue;
+         }
+ 
+-        ggml_type type = safetensors_dtype_to_ggml_type(dtype);
++        ggml_type type = is_nvfp4_weight ? GGML_TYPE_NVFP4 : safetensors_dtype_to_ggml_type(dtype);
+         if (type == GGML_TYPE_COUNT) {
+             set_error(error, "unsupported dtype '" + dtype + "' (tensor '" + name + "')");
+             return false;
+@@ -321,6 +361,16 @@ bool read_safetensors_file(const std::string& file_path,
+             }
+             elements *= ne[i];
+         }
++        if (is_nvfp4_weight) {
++            // The file stores two values per byte; the ggml tensor is sized in values.
++            if (n_dims != 2 || ne[0] <= 0 || ne[0] > INT64_MAX - 127 || ne[1] <= 0 || ne[1] > INT64_MAX / 2 ||
++                ne[1] % (ggml_blck_size(type) / 2) != 0) {
++                set_error(error, "invalid NVFP4 weight shape: '" + name + "'");
++                return false;
++            }
++            ne[1] *= 2;
++            elements *= 2;
++        }
+         const uint64_t storage_size = ggml_type_size(type) * ((dtype == "F64" || dtype == "I64") ? 2 : 1);
+         if (elements % ggml_blck_size(type) != 0 ||
+             elements / ggml_blck_size(type) > INT64_MAX / storage_size) {
+@@ -393,9 +443,40 @@ bool read_safetensors_file(const std::string& file_path,
+                 tensor_storage.w4_convrot_kind         = w4_kind;
+                 tensor_storage.int8_convrot            = config->second.convrot;
+                 tensor_storage.int8_convrot_group_size = config->second.group_size;
++            } else if (is_nvfp4_weight) {
++                tensor_storage.is_nvfp4_split = true;
++                const uint64_t scale_nbytes   = tensor_storage.nvfp4_scale_nbytes();
++                const std::vector<int64_t> scale_shape{tensor_storage.nvfp4_scale_rows(),
++                                                       static_cast<int64_t>(scale_nbytes / tensor_storage.nvfp4_scale_rows())};
++                auto scale = header_.find(module_name + ".weight_scale");
++                if (scale == header_.end() || !scale->is_object() || scale->value("dtype", "") != "F8_E4M3" ||
++                    (*scale)["shape"] != scale_shape || header_.find(module_name + ".weight_scale_2") == header_.end()) {
++                    set_error(error, "invalid NVFP4 scales for tensor '" + name + "'");
++                    return false;
++                }
++                const size_t scale_begin = (*scale)["data_offsets"][0].get<size_t>();
++                const size_t scale_end   = (*scale)["data_offsets"][1].get<size_t>();
++                if (scale_begin > scale_end || scale_end > file_size_ - data_start || scale_end - scale_begin != scale_nbytes) {
++                    set_error(error, "data offsets out of bounds for tensor '" + module_name + ".weight_scale'");
++                    return false;
++                }
++                tensor_storage.nvfp4_scale_offset = data_start + scale_begin;
++            }
++        } else if (ends_with(name, ".weight_scale_2")) {
++            const std::string module_name = name.substr(0, name.rfind('.'));
++            if (is_split_nvfp4(module_name)) {
++                if (tensor_storage.nelements() != 1) {
++                    set_error(error, "invalid NVFP4 scale for tensor '" + name + "'");
++                    return false;
++                }
++                // The sub-block scales are folded into the weight, so the global scalar takes their name.
++                tensor_storage.name = module_name + ".weight_scale";
+             }
+         } else if (ends_with(name, ".weight_scale") || ends_with(name, ".weight_s_channel")) {
+             const std::string module_name = name.substr(0, name.rfind('.'));
++            if (ends_with(name, ".weight_scale") && is_split_nvfp4(module_name)) {
++                continue;
++            }
+             auto config                   = comfy_quant_configs.find(module_name);
+             if (config != comfy_quant_configs.end() &&
+                 (config->second.format == "int8_tensorwise" || config->second.format == "convrot_w4a4" || config->second.format == "asym_w4a8_int8") &&
+@@ -409,7 +490,9 @@ bool read_safetensors_file(const std::string& file_path,
+         size_t tensor_data_size = end - begin;
+ 
+         bool tensor_size_ok;
+-        if (dtype == "F8_E4M3") {
++        if (tensor_storage.is_nvfp4_split) {
++            tensor_size_ok = (tensor_storage.nvfp4_packed_nbytes() == (int64_t)tensor_data_size);
++        } else if (dtype == "F8_E4M3") {
+             tensor_storage.is_f8_e4m3 = true;
+ #ifdef SD_USE_UPSTREAM_GGML
+             // f8 -> f16
+diff --git a/src/model_io/tensor_storage.h b/src/model_io/tensor_storage.h
+index 1062174e..ac400ade 100644
+--- a/src/model_io/tensor_storage.h
++++ b/src/model_io/tensor_storage.h
+@@ -25,6 +25,9 @@ struct TensorStorage {
+     int w4_convrot_kind         = 0;
+     bool int8_convrot           = false;
+     int int8_convrot_group_size = 0;
++    // ComfyUI NVFP4: the sub-block scales live in a separate file tensor, in cuBLAS tile order.
++    bool is_nvfp4_split         = false;
++    uint64_t nvfp4_scale_offset = 0;
+     int64_t ne[SD_MAX_DIMS]     = {1, 1, 1, 1, 1};
+     int n_dims                  = 0;
+ 
+@@ -60,6 +63,19 @@ struct TensorStorage {
+         return nelements() * ggml_type_size(type) / ggml_blck_size(type);
+     }
+ 
++    int64_t nvfp4_packed_nbytes() const {
++        return nelements() / 2;
++    }
++
++    // Scale rows are padded to the 128-row cuBLAS tile.
++    int64_t nvfp4_scale_rows() const {
++        return (ne[1] + 127) / 128 * 128;
++    }
++
++    int64_t nvfp4_scale_nbytes() const {
++        return nvfp4_scale_rows() * (ne[0] / ggml_blck_size(type)) * (ggml_type_size(type) - ggml_blck_size(type) / 2);
++    }
++
+     int64_t nbytes_to_read() const {
+         if (is_f64 || is_i64) {
+             return nbytes() * 2;
+diff --git a/src/model_loader.cpp b/src/model_loader.cpp
+index 73025a40..7515996d 100644
+--- a/src/model_loader.cpp
++++ b/src/model_loader.cpp
+@@ -1045,6 +1045,7 @@ std::vector<MmapTensorStore> ModelLoader::mmap_tensors(std::map<std::string, ggm
+ 
+             if (tensor_storage.is_f64 ||
+                 tensor_storage.is_i64 ||
++                tensor_storage.is_nvfp4_split ||
+ #ifdef SD_USE_UPSTREAM_GGML
+                 tensor_storage.is_f8_e4m3 ||
+                 tensor_storage.is_f8_e5m2 ||
+@@ -1216,6 +1217,7 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
+                 std::vector<uint8_t> read_buffer;
+                 std::vector<uint8_t> convert_buffer;
+                 std::vector<uint8_t> zip_entry_buffer;
++                std::vector<char> nvfp4_buffer;
+ 
+                 while (true) {
+                     int64_t t0, t1;
+@@ -1259,19 +1261,19 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
+ 
+                     size_t nbytes_to_read = tensor_storage.nbytes_to_read();
+ 
+-                    auto read_data = [&](char* buf, size_t n) -> bool {
++                    auto read_data = [&](char* buf, size_t n, uint64_t offset) -> bool {
+                         if (zip != nullptr) {
+                             if (zip_entry_openbyindex(zip, tensor_storage.index_in_zip) != 0) {
+                                 LOG_ERROR("failed to open zip entry for tensor '%s'", tensor_storage.name.c_str());
+                                 return false;
+                             }
+                             size_t entry_size = zip_entry_size(zip);
+-                            if (tensor_storage.offset > entry_size) {
++                            if (offset > entry_size) {
+                                 LOG_ERROR("tensor '%s' exceeds its zip storage entry", tensor_storage.name.c_str());
+                                 zip_entry_close(zip);
+                                 return false;
+                             }
+-                            size_t tensor_offset = static_cast<size_t>(tensor_storage.offset);
++                            size_t tensor_offset = static_cast<size_t>(offset);
+                             if (n > entry_size - tensor_offset) {
+                                 LOG_ERROR("tensor '%s' exceeds its zip storage entry", tensor_storage.name.c_str());
+                                 zip_entry_close(zip);
+@@ -1300,12 +1302,12 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
+                             }
+                             zip_entry_close(zip);
+                         } else if (mmapped) {
+-                            if (!mmapped->copy_data(buf, n, tensor_storage.offset)) {
++                            if (!mmapped->copy_data(buf, n, offset)) {
+                                 LOG_ERROR("read tensor data failed: '%s'", file_path.c_str());
+                                 return false;
+                             }
+                         } else {
+-                            file.seekg(tensor_storage.offset);
++                            file.seekg(offset);
+                             file.read(buf, n);
+                             if (!file) {
+                                 LOG_ERROR("read tensor data failed: '%s'", file_path.c_str());
+@@ -1346,7 +1348,36 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
+                     }
+ 
+                     t0 = ggml_time_ms();
+-                    if (!read_data(read_buf, nbytes_to_read)) {
++                    if (tensor_storage.is_nvfp4_split) {
++                        // ComfyUI packs consecutive values per byte (even index in the high nibble) and stores
++                        // the scales in cuBLAS tiles of 128 rows x 4 scales, laid out as [row % 32][row / 32][scale].
++                        // block_nvfp4 wants 4 scales, then per 16-value sub-block value j and j + 8 in one byte.
++                        const size_t packed_size    = static_cast<size_t>(tensor_storage.nvfp4_packed_nbytes());
++                        const size_t scale_size     = static_cast<size_t>(tensor_storage.nvfp4_scale_nbytes());
++                        const size_t blocks_per_row = static_cast<size_t>(tensor_storage.ne[0] / 64);
++                        const size_t rows           = static_cast<size_t>(tensor_storage.ne[1]);
++                        nvfp4_buffer.resize(packed_size + scale_size);
++                        const uint8_t* packed = (const uint8_t*)nvfp4_buffer.data();
++                        const uint8_t* scales = packed + packed_size;
++                        if (!read_data(nvfp4_buffer.data(), packed_size, tensor_storage.offset) ||
++                            !read_data(nvfp4_buffer.data() + packed_size, scale_size, tensor_storage.nvfp4_scale_offset)) {
++                            failed = true;
++                            break;
++                        }
++                        uint8_t* dst = (uint8_t*)read_buf;
++                        for (size_t row = 0; row < rows; row++) {
++                            const uint8_t* row_scales = scales + (row / 128) * blocks_per_row * 512 + (row % 32) * 16 + (row % 128 / 32) * 4;
++                            for (size_t block = 0; block < blocks_per_row; block++, packed += 32, dst += 36) {
++                                memcpy(dst, row_scales + block * 512, 4);
++                                for (size_t i = 0; i < 32; i++) {
++                                    const uint8_t* sub = packed + (i / 8) * 8;
++                                    const size_t j     = i % 8;
++                                    const int shift    = j % 2 == 0 ? 4 : 0;
++                                    dst[4 + i]         = static_cast<uint8_t>(((sub[j / 2] >> shift) & 0x0F) | (((sub[4 + j / 2] >> shift) & 0x0F) << 4));
++                                }
++                            }
++                        }
++                    } else if (!read_data(read_buf, nbytes_to_read, tensor_storage.offset)) {
+                         failed = true;
+                         break;
+                     }
+diff --git a/src/model_loader_files.cpp b/src/model_loader_files.cpp
+index 9ac5456c..9bd4d5a4 100644
+--- a/src/model_loader_files.cpp
++++ b/src/model_loader_files.cpp
+@@ -147,7 +147,20 @@ bool ModelLoader::add_file_impl(const std::string& path, const std::string& pref
+         }
+         if (tensor.index_in_zip < 0) {
+             const auto& stamp = physical_files[tensor.file_index];
+-            if (tensor.offset > stamp.size || static_cast<uint64_t>(tensor.nbytes_to_read()) > stamp.size - tensor.offset) {  // kcpp int8 fp8
++            uint64_t source_bytes = static_cast<uint64_t>(tensor.nbytes_to_read());
++            if (tensor.is_nvfp4_split) {
++                if (tensor.n_dims != 2 || tensor.ne[1] > INT64_MAX - 127) {
++                    LOG_ERROR("invalid NVFP4 tensor metadata for '%s'", tensor.name.c_str());
++                    return false;
++                }
++                const uint64_t scale_bytes = static_cast<uint64_t>(tensor.nvfp4_scale_nbytes());
++                if (tensor.nvfp4_scale_offset > stamp.size || scale_bytes > stamp.size - tensor.nvfp4_scale_offset) {
++                    LOG_ERROR("NVFP4 scales of tensor '%s' extend beyond its model file", tensor.name.c_str());
++                    return false;
++                }
++                source_bytes = static_cast<uint64_t>(tensor.nvfp4_packed_nbytes());
++            }
++            if (tensor.offset > stamp.size || source_bytes > stamp.size - tensor.offset) {  // kcpp int8 fp8
+                 LOG_ERROR("tensor '%s' extends beyond its model file", tensor.name.c_str());
+                 return false;
+             }
+diff --git a/src/model_manager_files.cpp b/src/model_manager_files.cpp
+index adeea95d..58aff79f 100644
+--- a/src/model_manager_files.cpp
++++ b/src/model_manager_files.cpp
+@@ -12,7 +12,8 @@ static bool same_tensor_source(const TensorStorage& a, const TensorStorage& b) {
+            a.is_f8_e4m3 == b.is_f8_e4m3 && a.is_f8_e5m2 == b.is_f8_e5m2 &&
+            a.is_f64 == b.is_f64 && a.is_i64 == b.is_i64 &&
+            a.is_int8_tensorwise == b.is_int8_tensorwise && a.w4_convrot_kind == b.w4_convrot_kind && a.int8_convrot == b.int8_convrot &&
+-           a.int8_convrot_group_size == b.int8_convrot_group_size;
++           a.int8_convrot_group_size == b.int8_convrot_group_size &&
++           a.is_nvfp4_split == b.is_nvfp4_split && a.nvfp4_scale_offset == b.nvfp4_scale_offset;
+ }
+ 
+ std::vector<TensorStorage> ModelManager::find_tensor_sources(const TensorState& state, const String2TensorStorage& sources) {

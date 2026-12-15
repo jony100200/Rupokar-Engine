@@ -1,0 +1,50 @@
+//! Native Rust OpenCL/CUDA audiovisual inference engine (DiT, Molmo2 GGUF, SVDQuant, GPU LoRA, Sol-H3-VAE Swin-3D, BigVGAN Audio VAE, TeaCache).
+pub mod audio_vae;
+pub mod block;
+pub mod checkpoint;
+pub mod conditioning;
+#[cfg(all(feature = "cuda", any(target_os = "linux", windows)))]
+pub mod cuda;
+pub mod cuda_ops;
+mod device_budget;
+pub mod ggquant;
+pub mod gguf;
+pub mod gpu;
+pub mod h3;
+pub mod h3_block;
+pub mod h3_checkpoint;
+#[cfg(all(feature = "cuda", any(target_os = "linux", windows)))]
+pub mod h3_cuda;
+pub mod h3_denoiser;
+pub mod h3_opencl;
+pub mod h5_loader;
+pub mod lora;
+pub mod h3_moe;
+pub mod tensor_stream;
+pub mod remote_plan;
+pub mod phase_memory;
+pub mod roofline;
+mod layer_prefetch;
+pub mod h3_sampler;
+pub mod image_input;
+pub mod opencl;
+pub mod opencl_ops;
+pub mod ops;
+pub mod packed;
+pub mod packed_gpu;
+pub mod pdd;
+pub mod picture_tiles;
+pub mod picture_vae;
+pub mod qualification;
+pub mod qwen3vl_vision;
+pub mod sampling;
+pub mod simd;
+pub mod teacache;
+pub mod text_encoder;
+pub mod tokenizer;
+pub mod vae_plan;
+pub mod video_vae;
+#[cfg(all(feature = "cuda", any(target_os = "linux", windows)))]
+pub mod video_vae_cuda;
+pub mod video_vae_encoder;
+pub mod w8;

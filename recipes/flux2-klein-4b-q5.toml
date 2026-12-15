@@ -1,0 +1,47 @@
+name = "FLUX.2 Klein 4B base (Q5_K)"
+roles = ["edit", "draft"]
+# A flow model: its largest sigma is 1.0.
+sigma_max = 1.0
+
+# Each file is an exact path under a model folder, or patterns tried in order
+# (`*` within a folder name, `**` across folders), so a moved file is still found.
+# Editing: pass the image to change after `--`, e.g. `rupokar run flux2-klein-4b-q5 -p "..." -- -r photo.png`.
+[files]
+diffusion-model = [
+    "unet/flux-2-klein-base-4b-Q5_K-ks.gguf",
+    "**/flux-2-klein-base-4b-Q5_K*.gguf",
+]
+llm = [
+    "text_encoders/Qwen3-4B-Q4_K_M.gguf",
+    "**/Qwen3-4B-Q4_K_M.gguf",
+]
+vae = [
+    "vae/flux2-vae.safetensors",
+    "**/flux2-vae.safetensors",
+    "**/flux2*ae*.safetensors",
+]
+
+[generate]
+steps = 20
+cfg_scale = 4.0
+sampler = "euler"
+width = 768
+height = 768
+flash_attention = true
+
+# warm_s = sampling time of the second image. vram_gb = rise over the idle card.
+# ram_gb = free system RAM the run needs (approximate).
+
+# Editing one 768 x 768 image (-r) at the same budget: 46.0 s, 4.7 GB VRAM, 1.7 GB working set.
+[[measured]]
+date = "2026-11-10"
+card = "RTX 4060 Ti 16 GB"
+gpu_match = "RTX 4060 Ti"
+backend = "cuda"
+engine = "stable-diffusion.cpp a3c49b13 + Rupokar patches 0001-0007"
+budget_gb = 6
+warm_s = 19.7
+vram_gb = 4.7
+ram_gb = 1.5
+label = "Supported"
+engine_args = ["--mmap"]

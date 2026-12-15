@@ -1,0 +1,69 @@
+{
+  "last_node_id": 4,
+  "last_link_id": 3,
+  "nodes": [
+    {
+      "id": 1,
+      "type": "RupokarVideoGenerate",
+      "pos": [80, 120],
+      "size": [420, 380],
+      "widgets_values": [
+        "http://127.0.0.1:1234",
+        "minimax-h3-fl2va-int4-sol24",
+        "t2v",
+        "Shot 1: A barista slides a steaming latte across a sunlit wooden cafe counter and says: \"Welcome in! Your fresh latte is ready.\"",
+        512,
+        288,
+        39,
+        8,
+        77,
+        0.15,
+        0.0,
+        "",
+        1.0
+      ]
+    },
+    {
+      "id": 2,
+      "type": "RupokarLastFrame",
+      "pos": [540, 180],
+      "size": [220, 60],
+      "inputs": [{"name": "images", "type": "IMAGE", "link": 1}]
+    },
+    {
+      "id": 3,
+      "type": "RupokarVideoGenerate",
+      "pos": [800, 120],
+      "size": [420, 400],
+      "inputs": [{"name": "first_frame", "type": "IMAGE", "link": 2}],
+      "widgets_values": [
+        "http://127.0.0.1:1234",
+        "minimax-h3-fl2va-int4-sol24",
+        "flf2v",
+        "Shot 2: Continuing directly from the first frame, the smiling barista raises her right hand in a friendly wave and says: \"Have a wonderful morning!\"",
+        512,
+        288,
+        39,
+        8,
+        78,
+        0.15,
+        0.0,
+        "",
+        1.0
+      ]
+    },
+    {
+      "id": 4,
+      "type": "PreviewImage",
+      "pos": [1260, 120],
+      "size": [360, 280],
+      "inputs": [{"name": "images", "type": "IMAGE", "link": 3}]
+    }
+  ],
+  "links": [
+    [1, 1, 0, 2, 0, "IMAGE"],
+    [2, 2, 0, 3, 1, "IMAGE"],
+    [3, 3, 0, 4, 0, "IMAGE"]
+  ],
+  "version": 0.4
+}

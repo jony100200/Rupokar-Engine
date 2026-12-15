@@ -1,0 +1,312 @@
+auto-fit : with --mmap, charge RAM only for weights that cannot be mapped
+
+The planner charged a component's full size against the RAM budget for CPU
+params, so with --mmap a model larger than free RAM was sent to disk params
+and copied out of the mapping on every pass. Weights used as stored are read
+in place from the mapped file and need no RAM copy; only the rest is charged
+now (a component counts as mapped when at least 95% of it maps).
+A tensor staged to the device a second time is streamed on every pass. Its
+mapped pages are now kept resident while RAM allows instead of being handed
+back, so a cyclic read of a model larger than the file cache does not miss
+on every pass.
+Measured on Krea 2 Turbo Q5_K_M, CUDA, --max-vram 6, 768x768, 8 steps,
+with 9.4 GB of RAM available: before, DiT on disk params, 145.3 s warm;
+after (with the --max-ram budget of the next change), DiT mapped, 58.5 s
+warm, 4.1 s per step after the first, peak working set 7.6 GB, free RAM
+never under 3.3 GB. Pixel statistics identical.
+
+
+
+diff --git a/src/core/backend_fit.cpp b/src/core/backend_fit.cpp
+index 76a351cf..2df61f36 100644
+--- a/src/core/backend_fit.cpp
++++ b/src/core/backend_fit.cpp
+@@ -38,6 +38,9 @@ namespace sd::backend_fit {
+         int64_t params_bytes  = 0;
+         int64_t reserve_bytes = 0;
+         int64_t staging_bytes = 0;
++        // Private RAM the params need when they live on the CPU. With --mmap, weights that are
++        // used as stored are read from the mapped file and only the rest needs a copy.
++        int64_t ram_bytes = 0;
+     };
+ 
+     struct Device {
+@@ -98,8 +101,22 @@ namespace sd::backend_fit {
+         return false;
+     }
+ 
+-    static std::vector<Component> estimate_components(ModelLoader& loader, ggml_type override_wtype) {
++    // Mirrors what ModelLoader::mmap_tensors can map in place.
++    static bool mappable(const TensorStorage& ts, ggml_type stored_type) {
++        if (ts.index_in_zip >= 0 || ts.is_f64 || ts.is_i64 || ts.is_nvfp4_split || ts.type != stored_type) {
++            return false;
++        }
++#ifdef SD_USE_UPSTREAM_GGML
++        if (ts.is_f8_e4m3 || ts.is_f8_e5m2) {
++            return false;
++        }
++#endif
++        return true;
++    }
++
++    static std::vector<Component> estimate_components(ModelLoader& loader, ggml_type override_wtype, bool enable_mmap) {
+         int64_t bytes[3]          = {0, 0, 0};
++        int64_t ram_bytes[3]      = {0, 0, 0};
+         int64_t largest_tensor[3] = {0, 0, 0};
+         for (const auto& [name, stored_tensor] : loader.get_tensor_storage_map()) {
+             TensorStorage ts = stored_tensor;
+@@ -107,6 +124,7 @@ namespace sd::backend_fit {
+             if (!classify_tensor(ts.name, kind)) {
+                 continue;
+             }
++            const ggml_type stored_type = ts.type;
+             if (ts.expected_type != GGML_TYPE_COUNT) {
+                 ts.type = ts.expected_type;
+             } else if (override_wtype != GGML_TYPE_COUNT && loader.tensor_should_be_converted(ts, override_wtype)) {
+@@ -114,13 +132,25 @@ namespace sd::backend_fit {
+             }
+             const int64_t tensor_bytes = (int64_t)ts.nbytes() + 64;
+             bytes[int(kind)] += tensor_bytes;
++            if (!enable_mmap || !mappable(ts, stored_type)) {
++                ram_bytes[int(kind)] += tensor_bytes;
++            }
+             largest_tensor[int(kind)] = std::max(largest_tensor[int(kind)], tensor_bytes);
+         }
+ 
++        auto component = [&](ComponentKind kind, const char* name, int64_t reserve) {
++            Component c{kind, name, bytes[int(kind)], reserve, largest_tensor[int(kind)], ram_bytes[int(kind)]};
++            // Some tensors are combined from several sources at load time and cannot be mapped;
++            // only count on the mapping when nearly all of a component maps.
++            if (c.ram_bytes > c.params_bytes / 20) {
++                c.ram_bytes = c.params_bytes;
++            }
++            return c;
++        };
+         return {
+-            {ComponentKind::DIT, "DiT", bytes[int(ComponentKind::DIT)], 2048 * MiB, largest_tensor[int(ComponentKind::DIT)]},
+-            {ComponentKind::CONDITIONER, "Conditioner", bytes[int(ComponentKind::CONDITIONER)], 2048 * MiB, largest_tensor[int(ComponentKind::CONDITIONER)]},
+-            {ComponentKind::VAE, "VAE", bytes[int(ComponentKind::VAE)], 1024 * MiB, largest_tensor[int(ComponentKind::VAE)]},
++            component(ComponentKind::DIT, "DiT", 2048 * MiB),
++            component(ComponentKind::CONDITIONER, "Conditioner", 2048 * MiB),
++            component(ComponentKind::VAE, "VAE", 1024 * MiB),
+         };
+     }
+ 
+@@ -164,7 +194,7 @@ namespace sd::backend_fit {
+         return out;
+     }
+ 
+-    static int64_t available_ram_bytes() {
++    int64_t available_ram_bytes() {
+ #if defined(_WIN32)
+         MEMORYSTATUSEX status{};
+         status.dwLength = sizeof(status);
+@@ -287,9 +317,9 @@ namespace sd::backend_fit {
+                 }
+                 continue;
+             }
+-            if (comp.params_bytes <= ram_budget_bytes) {
++            if (comp.ram_bytes <= ram_budget_bytes) {
+                 decision.params_location = ParamsLocation::CPU;
+-                ram_budget_bytes -= comp.params_bytes;
++                ram_budget_bytes -= comp.ram_bytes;
+                 continue;
+             }
+             if (runtime_devices.empty()) {
+@@ -355,8 +385,9 @@ namespace sd::backend_fit {
+             const std::string params = plan.decisions[ci].params_location == ParamsLocation::MAIN_GPU
+                                            ? plan.runtimes[ci].name
+                                            : params_backend_name(plan.decisions[ci], devices);
+-            LOG_INFO("    %-12s params %6lld MiB, compute reserve %5lld MiB -> compute %s, params %s",
+-                     comp.name, (long long)(comp.params_bytes / MiB), (long long)(comp.reserve_bytes / MiB),
++            LOG_INFO("    %-12s params %6lld MiB (%lld MiB mapped), compute reserve %5lld MiB -> compute %s, params %s",
++                     comp.name, (long long)(comp.params_bytes / MiB),
++                     (long long)((comp.params_bytes - comp.ram_bytes) / MiB), (long long)(comp.reserve_bytes / MiB),
+                      plan.runtimes[ci].name.c_str(), params.c_str());
+         }
+     }
+@@ -429,6 +460,7 @@ namespace sd::backend_fit {
+ 
+     bool derive_backend_specs(ModelLoader& loader,
+                               ggml_type override_wtype,
++                              bool enable_mmap,
+                               sd::ggml_graph_cut::MaxVramAssignment& budgets,
+                               std::string& runtime_spec,
+                               std::string& params_spec) {
+@@ -440,7 +472,7 @@ namespace sd::backend_fit {
+ 
+         // Resolve once to ensure dynamic backends are loaded before enumerating devices.
+         sd_backend_resolve_name("");
+-        const auto components = estimate_components(loader, override_wtype);
++        const auto components = estimate_components(loader, override_wtype, enable_mmap);
+         const auto devices    = enumerate_gpu_devices(budgets, !runtime_spec.empty());
+         std::vector<Runtime> runtimes;
+         if (!runtime_spec.empty() && !resolve_runtimes(components, devices, runtime_spec, runtimes, error)) {
+diff --git a/src/core/backend_fit.h b/src/core/backend_fit.h
+index ad1b60c6..c8adb834 100644
+--- a/src/core/backend_fit.h
++++ b/src/core/backend_fit.h
+@@ -9,8 +9,12 @@
+ 
+ namespace sd::backend_fit {
+ 
++    // Physical memory the OS could hand out now (file cache included), or -1 when unknown.
++    int64_t available_ram_bytes();
++
+     bool derive_backend_specs(ModelLoader& loader,
+                               ggml_type override_wtype,
++                              bool enable_mmap,
+                               sd::ggml_graph_cut::MaxVramAssignment& budgets,
+                               std::string& runtime_spec,
+                               std::string& params_spec);
+diff --git a/src/model_loader.cpp b/src/model_loader.cpp
+index 29d79417..fd6496e7 100644
+--- a/src/model_loader.cpp
++++ b/src/model_loader.cpp
+@@ -1097,6 +1097,15 @@ std::vector<MmapTensorStore> ModelLoader::mmap_tensors(std::map<std::string, ggm
+     return result;
+ }
+ 
++bool ModelLoader::is_mapped(const void* data, size_t size) const {
++    for (const auto& fdata : file_data) {
++        if (fdata.mmapped && fdata.mmapped->contains(data, size)) {
++            return true;
++        }
++    }
++    return false;
++}
++
+ void ModelLoader::release_mapped_pages(const void* data, size_t size) const {
+     for (const auto& fdata : file_data) {
+         if (fdata.mmapped && fdata.mmapped->contains(data, size)) {
+diff --git a/src/model_loader.h b/src/model_loader.h
+index 030459c2..a11da2f2 100644
+--- a/src/model_loader.h
++++ b/src/model_loader.h
+@@ -137,6 +137,7 @@ public:
+     std::vector<ggml_backend_buffer_t> get_device_mmap_buffers() const;
+     // Weights mapped from a file and now copied to a device: drop their pages from resident memory.
+     void release_mapped_pages(const void* data, size_t size) const;
++    bool is_mapped(const void* data, size_t size) const;
+     bool load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
+                       bool use_mmap                                    = false,
+                       const std::set<std::string>* target_tensor_names = nullptr,
+diff --git a/src/model_manager.cpp b/src/model_manager.cpp
+index 05bf7f0a..ad5cc759 100644
+--- a/src/model_manager.cpp
++++ b/src/model_manager.cpp
+@@ -10,6 +10,7 @@
+ #include <tuple>
+ #include <unordered_set>
+ 
++#include "core/backend_fit.h"
+ #include "core/ggml_extend_backend.h"
+ #include "core/util.h"
+ #include "model/adapter/lora.hpp"
+@@ -588,10 +589,10 @@ bool ModelManager::stage_tensors_to_compute_backend(const std::vector<TensorStat
+             }
+             ggml_backend_synchronize(compute_backend);
+             for (const auto& staged_tensor : staged_tensors) {
+-                // The source is the params copy; when it is a mapped file it is no longer needed in RAM.
++                // The source is the params copy, possibly pages of a mapped file.
+                 ggml_tensor* source = staged_tensor.second;
+                 if (source->buffer != nullptr && ggml_backend_buffer_is_host(source->buffer)) {
+-                    model_loader_.release_mapped_pages(source->data, ggml_nbytes(source));
++                    after_mapped_staging(staged_tensor.first, source->data, ggml_nbytes(source));
+                 }
+             }
+ 
+@@ -863,6 +864,33 @@ bool ModelManager::mmap_params(const std::vector<TensorState*>& states,
+     return true;
+ }
+ 
++void ModelManager::after_mapped_staging(TensorState* state, const void* data, size_t size) {
++    if (state == nullptr || !model_loader_.is_mapped(data, size)) {
++        return;
++    }
++    ++state->mapped_stagings;
++    if (state->mapped_pages_kept) {
++        return;
++    }
++    // A tensor staged a second time does not stay on the device, so it is read again on every
++    // pass. Keeping its pages resident, as far as RAM allows, stops a cyclic read of a model
++    // larger than the file cache from missing the cache on every pass.
++    if (state->mapped_stagings >= 2) {
++        const int64_t available = sd::backend_fit::available_ram_bytes();
++        const int64_t reserve   = std::max<int64_t>(2048ll * 1024 * 1024, available / 10);
++        if (kept_mapped_budget_ < 0 && available >= 0) {
++            kept_mapped_budget_ = std::max<int64_t>(available - reserve, 0);
++        }
++        if (available - (int64_t)size > reserve &&
++            (int64_t)(kept_mapped_bytes_ + size) <= kept_mapped_budget_) {
++            state->mapped_pages_kept = true;
++            kept_mapped_bytes_ += size;
++            return;
++        }
++    }
++    model_loader_.release_mapped_pages(data, size);
++}
++
+ bool ModelManager::can_mmap_storage(const TensorState& state) const {
+     if (state.sources.size() > 1 || state.source_file != 0 || !enable_mmap_ || state.residency_mode != ResidencyMode::ParamBackend) {
+         return false;
+diff --git a/src/model_manager.h b/src/model_manager.h
+index 81d2546a..83ee3cf1 100644
+--- a/src/model_manager.h
++++ b/src/model_manager.h
+@@ -54,6 +54,10 @@ private:
+ 
+         bool loaded_to_params_backend  = false;
+         bool staged_to_compute_backend = false;
++        // Times the tensor was copied to a device from a mapped file, and whether its pages are
++        // being kept resident because it is streamed again on every pass.
++        uint32_t mapped_stagings = 0;
++        bool mapped_pages_kept   = false;
+         uint64_t applied_lora_epoch    = UINT64_MAX;
+         uint64_t last_use_epoch        = 0;
+     };
+@@ -112,6 +116,10 @@ private:
+     uint64_t residency_epoch_        = 0;
+     int n_threads_                   = 0;
+     bool enable_mmap_                = false;
++    // Mapped pages kept resident for tensors that are streamed on every pass, and the RAM
++    // that may hold them (set on first use from what is available then).
++    size_t kept_mapped_bytes_        = 0;
++    int64_t kept_mapped_budget_      = -1;
+     bool writable_mmap_              = false;
+     bool segmented_compute_disabled_ = false;
+     bool prefetch_disabled_          = false;
+@@ -141,6 +149,8 @@ private:
+     static std::vector<TensorStorage> find_tensor_sources(const TensorState& state, const String2TensorStorage& sources);
+     bool load_tensor_parts(TensorState& state);
+     bool can_mmap_storage(const TensorState& state) const;
++    // After a copy to a device from `data`: keep or drop the mapped pages it came from.
++    void after_mapped_staging(TensorState* state, const void* data, size_t size);
+     bool alloc_params_buffers(const std::vector<TensorState*>& states,
+                               std::vector<ParamsStorageBlock*>& created_storage_blocks);
+     bool load_tensors(const std::vector<TensorState*>& states);
+diff --git a/src/model_manager_prefetch.cpp b/src/model_manager_prefetch.cpp
+index 4a8fb72e..7af95ba7 100644
+--- a/src/model_manager_prefetch.cpp
++++ b/src/model_manager_prefetch.cpp
+@@ -342,7 +342,7 @@ bool ModelManager::activate_prefetched_params(
+             state->staged_to_compute_backend = true;
+             state->last_use_epoch            = use_epoch;
+             if (staging_tensor->buffer != nullptr && ggml_backend_buffer_is_host(staging_tensor->buffer)) {
+-                model_loader_.release_mapped_pages(staging_tensor->data, ggml_nbytes(staging_tensor));
++                after_mapped_staging(state, staging_tensor->data, ggml_nbytes(staging_tensor));
+             }
+         }
+         compute_staging_blocks_.push_back(std::move(staging_block));
+diff --git a/src/pipeline/diffusion_engine.cpp b/src/pipeline/diffusion_engine.cpp
+index dc2f8231..3c6dd7e2 100644
+--- a/src/pipeline/diffusion_engine.cpp
++++ b/src/pipeline/diffusion_engine.cpp
+@@ -981,6 +981,7 @@ bool StableDiffusionGGML::init(const sd_ctx_params_t* sd_ctx_params) {
+     if (auto_fit_enabled) {
+         if (!sd::backend_fit::derive_backend_specs(model_loader,
+                                                    sd_type_to_ggml_type(sd_ctx_params->wtype),
++                                                   enable_mmap,
+                                                    max_vram_assignment,
+                                                    backend_spec,
+                                                    params_backend_spec)) {

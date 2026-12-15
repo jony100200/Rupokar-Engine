@@ -1,0 +1,208 @@
+diff --git a/include/trellis.h b/include/trellis.h
+index 088f330..975d180 100644
+--- a/include/trellis.h
++++ b/include/trellis.h
+@@ -200,6 +200,22 @@ trellis_status trellis_tensor_store_load_gguf(
+     const char * gguf_path,
+     size_t * loaded_tensors);
+ 
++/* Loads a GGUF weight file (any ggml type, including k-quants) into a store
++ * created here with tensor_slack spare tensor slots. Tensor names and ggml
++ * shapes are taken from the file as written. Returns total tensor bytes. */
++trellis_status trellis_tensor_store_load_gguf_ex(
++    trellis_tensor_store * store,
++    const trellis_backend_context * backend,
++    const char * gguf_path,
++    size_t tensor_slack,
++    size_t * loaded_tensors,
++    uint64_t * data_bytes,
++    trellis_tensor_store_load_progress_callback progress_callback,
++    void * progress_user_data);
++
++/* Total tensor bytes of a GGUF file, or 0 if it cannot be read. */
++uint64_t trellis_gguf_data_bytes(const char * gguf_path);
++
+ typedef enum trellis_log_level {
+     TRELLIS_LOG_DEBUG = 0,
+     TRELLIS_LOG_INFO = 1,
+diff --git a/src/runtime/trellis_runtime.c b/src/runtime/trellis_runtime.c
+index e0c05da..1c5ffce 100644
+--- a/src/runtime/trellis_runtime.c
++++ b/src/runtime/trellis_runtime.c
+@@ -409,6 +409,32 @@ static int trellis_load_tensor_store_impl(
+     memset(store, 0, sizeof(*store));
+ 
+     TRELLIS_INFO("%s: loading '%s'", label == NULL ? "model" : label, path);
++    const size_t path_len = strlen(path);
++    if (path_len > 5 && strcmp(path + path_len - 5, ".gguf") == 0) {
++        /* Quantized (k-quant) weights written by Ojon: ggml types are kept as stored. */
++        size_t gguf_loaded = 0;
++        uint64_t gguf_bytes = 0;
++        model_load_progress_context gguf_progress;
++        gguf_progress.label = label == NULL ? "model" : label;
++        gguf_progress.start_us = ggml_time_us();
++        trellis_status gguf_status = trellis_tensor_store_load_gguf_ex(
++            store, backend, path, tensor_slack, &gguf_loaded, &gguf_bytes,
++            model_load_progress, &gguf_progress);
++        const int64_t gguf_us = ggml_time_us() - gguf_progress.start_us;
++        if (gguf_status != TRELLIS_STATUS_OK) {
++            TRELLIS_ERROR("%s: gguf load failed: %s", gguf_progress.label, trellis_status_string(gguf_status));
++            return 0;
++        }
++        if (result != NULL) {
++            result->tensors = gguf_loaded;
++            result->bytes = gguf_bytes;
++            result->seconds = gguf_us <= 0 ? 0.0 : (double) gguf_us / 1000000.0;
++        }
++        TRELLIS_INFO("%s: loaded %zu gguf tensors (%.1f MiB) to %s in %.2fs", gguf_progress.label, gguf_loaded,
++            (double) gguf_bytes / (1024.0 * 1024.0), trellis_backend_kind_name(backend->kind),
++            gguf_us <= 0 ? 0.0 : (double) gguf_us / 1000000.0);
++        return 1;
++    }
+     trellis_safetensors st;
+     trellis_status status = trellis_safetensors_open(path, &st);
+     if (status != TRELLIS_STATUS_OK) {
+diff --git a/src/tasks/image_to_3d/model_cache.c b/src/tasks/image_to_3d/model_cache.c
+index b07a523..66d39d8 100644
+--- a/src/tasks/image_to_3d/model_cache.c
++++ b/src/tasks/image_to_3d/model_cache.c
+@@ -51,6 +51,11 @@ static size_t cache_store_budget_bytes(const trellis_tensor_store * store) {
+ }
+ 
+ static size_t estimate_safetensors_data_bytes(const char * path) {
++    const size_t path_len = strlen(path);
++    if (path_len > 5 && strcmp(path + path_len - 5, ".gguf") == 0) {
++        const uint64_t gguf_bytes = trellis_gguf_data_bytes(path);
++        return gguf_bytes > (uint64_t) SIZE_MAX ? SIZE_MAX : (size_t) gguf_bytes;
++    }
+     trellis_safetensors st;
+     memset(&st, 0, sizeof(st));
+     if (trellis_safetensors_open(path, &st) != TRELLIS_STATUS_OK) {
+diff --git a/src/weights/tensor_store.c b/src/weights/tensor_store.c
+index 88ae90a..a39184b 100644
+--- a/src/weights/tensor_store.c
++++ b/src/weights/tensor_store.c
+@@ -487,6 +487,123 @@ trellis_status trellis_tensor_store_load_safetensors_ex(
+         progress_user_data);
+ }
+ 
++uint64_t trellis_gguf_data_bytes(const char * gguf_path) {
++    if (gguf_path == NULL) {
++        return 0;
++    }
++    struct gguf_init_params params = { .no_alloc = true, .ctx = NULL };
++    struct gguf_context * gguf = gguf_init_from_file(gguf_path, params);
++    if (gguf == NULL) {
++        return 0;
++    }
++    uint64_t total = 0;
++    const int64_t n = gguf_get_n_tensors(gguf);
++    for (int64_t i = 0; i < n; ++i) {
++        total += (uint64_t) gguf_get_tensor_size(gguf, i);
++    }
++    gguf_free(gguf);
++    return total;
++}
++
++trellis_status trellis_tensor_store_load_gguf_ex(
++    trellis_tensor_store * store,
++    const trellis_backend_context * backend,
++    const char * gguf_path,
++    size_t tensor_slack,
++    size_t * loaded_tensors,
++    uint64_t * data_bytes,
++    trellis_tensor_store_load_progress_callback progress_callback,
++    void * progress_user_data) {
++    if (store == NULL || backend == NULL || backend->backend == NULL || gguf_path == NULL) {
++        return TRELLIS_STATUS_INVALID_ARGUMENT;
++    }
++    struct ggml_context * meta = NULL;
++    struct gguf_init_params params = { .no_alloc = true, .ctx = &meta };
++    struct gguf_context * gguf = gguf_init_from_file(gguf_path, params);
++    if (gguf == NULL || meta == NULL) {
++        if (gguf != NULL) {
++            gguf_free(gguf);
++        }
++        if (meta != NULL) {
++            ggml_free(meta);
++        }
++        return TRELLIS_STATUS_PARSE_ERROR;
++    }
++    const int64_t n = gguf_get_n_tensors(gguf);
++    trellis_status status = n > 0 ?
++        trellis_tensor_store_init(store, (size_t) n + tensor_slack, 0) :
++        TRELLIS_STATUS_PARSE_ERROR;
++    uint64_t total = 0;
++    for (int64_t i = 0; status == TRELLIS_STATUS_OK && i < n; ++i) {
++        const char * name = gguf_get_tensor_name(gguf, i);
++        const struct ggml_tensor * src = name == NULL ? NULL : ggml_get_tensor(meta, name);
++        if (src == NULL) {
++            status = TRELLIS_STATUS_PARSE_ERROR;
++            break;
++        }
++        struct ggml_tensor * dst = ggml_new_tensor(store->ctx, src->type, GGML_MAX_DIMS, src->ne);
++        if (dst == NULL) {
++            status = TRELLIS_STATUS_OUT_OF_MEMORY;
++            break;
++        }
++        ggml_set_name(dst, name);
++        status = store_append(store, name, dst);
++        total += (uint64_t) gguf_get_tensor_size(gguf, i);
++    }
++    ggml_free(meta);
++    if (status == TRELLIS_STATUS_OK) {
++        store->buffer = ggml_backend_alloc_ctx_tensors(store->ctx, backend->backend);
++        if (store->buffer == NULL) {
++            status = TRELLIS_STATUS_OUT_OF_MEMORY;
++        }
++    }
++    FILE * f = status == TRELLIS_STATUS_OK ? fopen(gguf_path, "rb") : NULL;
++    if (status == TRELLIS_STATUS_OK && f == NULL) {
++        status = TRELLIS_STATUS_IO_ERROR;
++    }
++    const size_t data_offset = gguf_get_data_offset(gguf);
++    uint64_t done = 0;
++    for (int64_t i = 0; status == TRELLIS_STATUS_OK && i < n; ++i) {
++        struct ggml_tensor * tensor = store->entries[i].tensor;
++        const size_t bytes = gguf_get_tensor_size(gguf, i);
++        void * tmp = malloc(bytes == 0 ? 1 : bytes);
++        if (bytes != ggml_nbytes(tensor)) {
++            status = TRELLIS_STATUS_PARSE_ERROR;
++        } else if (tmp == NULL) {
++            status = TRELLIS_STATUS_OUT_OF_MEMORY;
++        } else if (trellis_file_seek_set_sum_u64(
++                       f, (uint64_t) data_offset, (uint64_t) gguf_get_tensor_offset(gguf, i)) != 0 ||
++                   (bytes != 0 && fread(tmp, 1, bytes, f) != bytes)) {
++            status = TRELLIS_STATUS_IO_ERROR;
++        } else {
++            ggml_backend_tensor_set(tensor, tmp, 0, bytes);
++            done += bytes;
++            if (progress_callback != NULL) {
++                trellis_tensor_store_load_progress progress = {
++                    gguf_path, store->entries[i].name, (size_t) i + 1, (size_t) n, done, total
++                };
++                progress_callback(&progress, progress_user_data);
++            }
++        }
++        free(tmp);
++    }
++    if (f != NULL) {
++        fclose(f);
++    }
++    gguf_free(gguf);
++    if (status != TRELLIS_STATUS_OK) {
++        trellis_tensor_store_free(store);
++        return status;
++    }
++    if (loaded_tensors != NULL) {
++        *loaded_tensors = (size_t) n;
++    }
++    if (data_bytes != NULL) {
++        *data_bytes = total;
++    }
++    return TRELLIS_STATUS_OK;
++}
++
+ trellis_status trellis_tensor_store_load_gguf(
+     trellis_tensor_store * store,
+     const trellis_backend_context * backend,
