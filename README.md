@@ -19,7 +19,13 @@ Rupokar is an inference engine, not a graphical editor. Run it directly, integra
 </tr>
 </table>
 
-### Native audiovisual video
+### Native audiovisual video — 15-second continuous clip
+
+https://github.com/user-attachments/assets/6e641665-64e7-4c45-ae90-4ac0194fc96b
+
+15.42 seconds, 512 × 288, with synchronized audio and first/last-frame continuation. [Download original MP4](https://github.com/jony100200/Rupokar-Engine/releases/download/v0.1.0/rupokar-15s-cinematic.mp4).
+
+### Short audiovisual sample
 
 https://github.com/user-attachments/assets/8038e475-6658-4f11-81d7-a086cc1edc75
 
