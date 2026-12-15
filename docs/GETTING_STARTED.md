@@ -2,7 +2,7 @@
 
 ## 1. Install
 
-Extract the release to a writable folder. Use the executable shipped for your platform, with working GPU drivers, and install ffmpeg on PATH for video. The portable package includes configured engine binaries and adjacent libraries; system runtimes and drivers are still required. Do not copy old executables over a new release. Preserve your models/output separately.
+Extract the Windows x64 release to a writable folder. Install the [Windows runtime prerequisites](WINDOWS_REQUIREMENTS.md), including the Microsoft Visual C++ runtime, the relevant GPU driver/runtime, and FFmpeg on PATH for video. The package includes compiled inference engines; it does not require a compiler, Python, ComfyUI, or developer-side scripts. Do not copy old executables over a new release. Preserve your models/output separately.
 
 ## 2. Models
 

@@ -23,9 +23,13 @@ Rupokar is an inference engine, not a graphical editor. Run it directly, integra
 </tr>
 </table>
 
-<img src="Assets/showcase/h3-video-frames.png" alt="Sequential frames from the native audiovisual engine" width="100%">
+### Native audiovisual video
 
-**MiniMax H3 Video:** [Watch the generated MP4 with audio](Assets/showcase/h3-video-demo.mp4). The images and video are actual Rupokar qualification outputs, resized or repackaged for display. The brand banner is promotional artwork, not a benchmark result.
+https://github.com/user-attachments/assets/8038e475-6658-4f11-81d7-a086cc1edc75
+
+Play the original generated clip above and unmute to hear its synchronized audio. [Showcase player](https://github.com/jony100200/Rupokar-Engine/issues/1) · [Original MP4](Assets/showcase/h3-video-demo.mp4)
+
+The images and video are actual Rupokar qualification outputs, resized or repackaged for display. The brand banner is promotional artwork, not a benchmark result.
 
 ## Why Rupokar?
 
@@ -38,7 +42,7 @@ Rupokar is an inference engine, not a graphical editor. Run it directly, integra
 ## Quick start — Windows
 
 1. Download the portable ZIP from [Releases](https://github.com/jony100200/Rupokar-Engine/releases/tag/v0.1.0) and extract it to a writable folder.
-2. Install your GPU driver and any required runtime; install FFmpeg for video.
+2. Install your GPU driver and the [Windows runtime prerequisites](docs/WINDOWS_REQUIREMENTS.md). FFmpeg is required for video; CUDA image mode requires the CUDA 13 cuBLAS runtime. No Python or ComfyUI installation is needed for standalone generation.
 3. Download the exact Anima Q6 model, encoder and VAE in the [model guide](docs/MODEL_DOWNLOADS.md). Put them in the local model folders, or point `rupokar.toml` to your existing library.
 4. Open PowerShell in the extracted folder and run:
 
