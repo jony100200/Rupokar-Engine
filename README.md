@@ -1,7 +1,3 @@
-<p align="center">
-  <img src="Assets/RUPOKAR_Banner.png" alt="Rupokar — The engine behind imagination" width="100%">
-</p>
-
 # Rupokar
 
 **Create more. Upgrade less.** Local image and video inference for consumer hardware, from Kalponic Studio.
