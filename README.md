@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="Assets/github-social-preview.jpg" alt="Rupokar — Create more. Upgrade less." width="100%">
+  <img src="Assets/rupokar-banner.jpg" alt="Rupokar — Create more. Upgrade less." width="100%">
 </p>
 
 # Rupokar
