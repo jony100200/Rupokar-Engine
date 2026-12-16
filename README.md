@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="Assets/github-social-preview.jpg" alt="Rupokar — Create more. Upgrade less." width="100%">
+</p>
+
 # Rupokar
 
 **Create more. Upgrade less.** Local image and video inference for consumer hardware, from Kalponic Studio.
