@@ -35,6 +35,14 @@ https://github.com/user-attachments/assets/8038e475-6658-4f11-81d7-a086cc1edc75
 
 Play the original generated clip above and unmute to hear its synchronized audio. [Showcase player](https://github.com/jony100200/Rupokar-Engine/issues/1) · [Original MP4](Assets/showcase/h3-video-demo.mp4)
 
+### 4 GB NVIDIA laptop proof (RTX 3050 Laptop 4 GB)
+
+[![Play 4 GB RTX 3050 Laptop talking video](https://github.com/jony100200/Rupokar-Engine/releases/download/v0.1.0-preview2/rtx3050-4gb-video-frames-vs-b60.png)](https://github.com/jony100200/Rupokar-Engine/releases/download/v0.1.0-preview2/Choloman-Laptop3050-4GB-4step-124f-seed77.mp4)
+
+![RTX 3050 4 GB CUDA parity sheet vs desktop RTX 4060 Ti](https://github.com/jony100200/Rupokar-Engine/releases/download/v0.1.0-preview2/rtx3050-4gb-cuda-parity-sheet.png)
+
+[Watch/download 4 GB laptop talking video (MP4)](https://github.com/jony100200/Rupokar-Engine/releases/download/v0.1.0-preview2/Choloman-Laptop3050-4GB-4step-124f-seed77.mp4) · [Preview 2 release notes](https://github.com/jony100200/Rupokar-Engine/releases/tag/v0.1.0-preview2)
+
 The images and video are actual Rupokar qualification outputs, resized or repackaged for display. The brand banner is promotional artwork, not a benchmark result.
 
 ## Why Rupokar?
