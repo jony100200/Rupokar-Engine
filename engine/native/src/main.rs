@@ -1204,6 +1204,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some("h3-opencl-generate-av") => {
             run_opencl_generate_av(&mut args)?;
         }
+        Some("h3-opencl-upscale-latent") => {
+            run_opencl_upscale_latent(&mut args)?;
+        }
         Some(mode @ ("packed-probe" | "packed-gpu-host-probe")) => {
             let path=args.next().ok_or("missing checkpoint")?;
             let name=args.next().ok_or("missing prefix")?;
@@ -2522,6 +2525,135 @@ fn resolve_prompt_arg(prompt: &str, is_molmo_gguf: bool, has_ref: bool) -> Resul
     }
 }
 
+fn sha256_file_hex(path: &str) -> Result<String, Box<dyn std::error::Error>> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut f = std::fs::File::open(path)?;
+    let mut h = Sha256::new();
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(format!("{:x}", h.finalize()))
+}
+
+fn write_f32_latents_safetensors(
+    path: &str,
+    video: &[f32],
+    v_shape: [usize; 4],
+    audio: Option<(&[f32], [usize; 2])>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::Write;
+    let v_bytes = video.len().checked_mul(4).ok_or("video latent size overflow")?;
+    let mut hdr = serde_json::Map::new();
+    hdr.insert(
+        "video".into(),
+        serde_json::json!({ "dtype": "F32", "shape": v_shape, "data_offsets": [0, v_bytes] }),
+    );
+    let mut end = v_bytes;
+    if let Some((aud, a_shape)) = audio {
+        let a_bytes = aud.len().checked_mul(4).ok_or("audio latent size overflow")?;
+        hdr.insert(
+            "audio".into(),
+            serde_json::json!({ "dtype": "F32", "shape": a_shape, "data_offsets": [end, end + a_bytes] }),
+        );
+        end += a_bytes;
+    }
+    let mut header_bytes = serde_json::to_vec(&serde_json::Value::Object(hdr))?;
+    while header_bytes.len() % 8 != 0 {
+        header_bytes.push(b' ');
+    }
+    let _ = end;
+    let tmp = format!("{path}.part-{}", std::process::id());
+    {
+        let mut f = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
+        f.write_all(&(header_bytes.len() as u64).to_le_bytes())?;
+        f.write_all(&header_bytes)?;
+        for &v in video {
+            f.write_all(&v.to_le_bytes())?;
+        }
+        if let Some((aud, _)) = audio {
+            for &v in aud {
+                f.write_all(&v.to_le_bytes())?;
+            }
+        }
+        f.flush()?;
+    }
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+type LoadedLatents = (Vec<f32>, [usize; 4], Option<(Vec<f32>, [usize; 2])>);
+
+fn read_f32_latents_safetensors(path: &str) -> Result<LoadedLatents, Box<dyn std::error::Error>> {
+    let mut c = Checkpoint::open(path, 32 << 20)?;
+    let vi = c.tensors().get("video").ok_or("missing `video` tensor in latent safetensors")?.clone();
+    if vi.shape.len() != 4 {
+        return Err(format!("expected 4D `video` latent [24,T,H,W], got {:?}", vi.shape).into());
+    }
+    let v_shape = [vi.shape[0], vi.shape[1], vi.shape[2], vi.shape[3]];
+    let v_budget = vi.elements()?.checked_mul(8).ok_or("video latent budget overflow")?.max(4096);
+    let video = c.read_f32("video", v_budget)?;
+    let audio = if let Some(ai) = c.tensors().get("audio").cloned() {
+        if ai.shape.len() != 2 {
+            return Err(format!("expected 2D `audio` latent [64,A], got {:?}", ai.shape).into());
+        }
+        let a_shape = [ai.shape[0], ai.shape[1]];
+        let a_budget = ai.elements()?.checked_mul(8).ok_or("audio latent budget overflow")?.max(4096);
+        Some((c.read_f32("audio", a_budget)?, a_shape))
+    } else {
+        None
+    };
+    Ok((video, v_shape, audio))
+}
+
+fn parse_upscale_target(spec: &str) -> Result<(usize, usize), Box<dyn std::error::Error>> {
+    let (h, w) = spec.split_once('x').ok_or("expected --upscale-target <lat_h>x<lat_w>")?;
+    let lh = h.parse::<usize>()?;
+    let lw = w.parse::<usize>()?;
+    if lh < 2 || lw < 2 {
+        return Err("invalid --upscale-target dimensions".into());
+    }
+    Ok((lh, lw))
+}
+
+fn run_opencl_upscale_latent(args: &mut impl Iterator<Item = String>) -> Result<(), Box<dyn std::error::Error>> {
+    use rupokar_native::{latent_upscaler, opencl::OpenCl};
+    let ckpt = args.next().ok_or("upscaler ckpt required")?;
+    let in_path = args.next().ok_or("in latent safetensors required")?;
+    let out_path = args.next().ok_or("out latent safetensors required")?;
+    let out_h = args.next().ok_or("out_h required")?.parse::<usize>()?;
+    let out_w = args.next().ok_or("out_w required")?.parse::<usize>()?;
+    if args.next().is_some() {
+        return Err("usage: h3-opencl-upscale-latent <upscaler.safetensors> <in.safetensors> <out.safetensors> <out_h> <out_w>".into());
+    }
+    let (video, [c_ch, t, h, w], audio) = read_f32_latents_safetensors(&in_path)?;
+    if c_ch != latent_upscaler::CHANNELS {
+        return Err(format!("expected {} channels, got {c_ch}", latent_upscaler::CHANNELS).into());
+    }
+    let mut ocl = OpenCl::new(768 * 1024 * 1024)?;
+    let mut uc = Checkpoint::open(&ckpt, 32 << 20)?;
+    let now = std::time::Instant::now();
+    let up = latent_upscaler::upscale_opencl(&mut uc, &mut ocl, &video, [t, h, w], [out_h, out_w])?;
+    let elapsed_s = now.elapsed().as_secs_f64();
+    let aud_ref = audio.as_ref().map(|(a, s)| (a.as_slice(), *s));
+    write_f32_latents_safetensors(&out_path, &up, [c_ch, t, out_h, out_w], aud_ref)?;
+    println!(
+        "{}",
+        serde_json::json!({
+            "in_shape": [c_ch, t, h, w],
+            "out_shape": [c_ch, t, out_h, out_w],
+            "elapsed_s": elapsed_s,
+            "output": out_path,
+        })
+    );
+    Ok(())
+}
+
 fn encode_conditioning_refs(
     video_vae_ckpt: &str,
     lat_t: usize,
@@ -2605,10 +2737,18 @@ fn run_opencl_generate_av(args: &mut impl Iterator<Item = String>) -> Result<(),
     let mut phase_host_cache = false;
     let mut uniform_schedule = false;
     let mut piflow_final_scale: Option<f32> = None;
+    let mut beta57_2step = false;
     let mut teacache_thresh: Option<f64> = None;
     let mut sparse_attn_tau: Option<f32> = None;
     let mut phase_device_free: Option<u64> = None;
     let mut phase_device_name: Option<String> = None;
+    let mut save_latent_path: Option<String> = None;
+    let mut init_latent_path: Option<String> = None;
+    let mut latent_upscaler_path: Option<String> = None;
+    let mut upscale_target_hw: Option<(usize, usize)> = None;
+    let mut refine_denoise: Option<f32> = None;
+    let mut refine_steps: usize = 2;
+    let mut capture_activations_path: Option<String> = None;
     let mut tail = rest.into_iter();
     while let Some(arg) = tail.next() {
         match arg.as_str() {
@@ -2622,6 +2762,7 @@ fn run_opencl_generate_av(args: &mut impl Iterator<Item = String>) -> Result<(),
             "--prime-host-cache" => prime_host_cache = true,
             "--phase-host-cache" => phase_host_cache = true,
             "--uniform-schedule" => uniform_schedule = true,
+            "--beta57-2step" => beta57_2step = true,
             "--piflow-final-scale" => {
                 piflow_final_scale = Some(tail.next().ok_or(usage)?.parse::<f32>()?)
             }
@@ -2630,6 +2771,23 @@ fn run_opencl_generate_av(args: &mut impl Iterator<Item = String>) -> Result<(),
             }
             "--sparse-attn" => {
                 sparse_attn_tau = Some(tail.next().ok_or(usage)?.parse::<f32>()?)
+            }
+            "--save-latent" if save_latent_path.is_none() => save_latent_path = Some(tail.next().ok_or(usage)?),
+            "--init-latent" if init_latent_path.is_none() => init_latent_path = Some(tail.next().ok_or(usage)?),
+            "--latent-upscaler" if latent_upscaler_path.is_none() => {
+                latent_upscaler_path = Some(tail.next().ok_or(usage)?)
+            }
+            "--upscale-target" if upscale_target_hw.is_none() => {
+                upscale_target_hw = Some(parse_upscale_target(&tail.next().ok_or(usage)?)?)
+            }
+            "--refine-denoise" if refine_denoise.is_none() => {
+                refine_denoise = Some(tail.next().ok_or(usage)?.parse::<f32>()?)
+            }
+            "--refine-steps" => {
+                refine_steps = tail.next().ok_or(usage)?.parse::<usize>()?;
+            }
+            "--capture-activations" if capture_activations_path.is_none() => {
+                capture_activations_path = Some(tail.next().ok_or(usage)?)
             }
             "--phase-device-free-mib" if phase_device_free.is_none() => {
                 phase_device_free =
@@ -2648,6 +2806,7 @@ fn run_opencl_generate_av(args: &mut impl Iterator<Item = String>) -> Result<(),
                 && !phase_host_cache
                 && !uniform_schedule
                 && piflow_final_scale.is_none()
+                && !beta57_2step
                 && teacache_thresh.is_none()
                 && sparse_attn_tau.is_none()
                 && phase_device_free.is_none()
@@ -2673,6 +2832,33 @@ fn run_opencl_generate_av(args: &mut impl Iterator<Item = String>) -> Result<(),
         return Err(usage.into());
     }
 
+    if beta57_2step && (steps != 2 || uniform_schedule || piflow_final_scale.is_some()) {
+        return Err("--beta57-2step requires exactly two steps and no conflicting schedule".into());
+    }
+    if let Some(d) = refine_denoise {
+        if !d.is_finite() || d <= 0.0 || d > 1.0 || !(1..=16).contains(&refine_steps) {
+            return Err("--refine-denoise requires float in (0, 1] and --refine-steps in 1..=16".into());
+        }
+    }
+    if upscale_target_hw.is_some() && latent_upscaler_path.is_none() {
+        return Err("--upscale-target requires --latent-upscaler".into());
+    }
+    let post_up_hw = if latent_upscaler_path.is_some() {
+        upscale_target_hw.unwrap_or((lat_h * 2, lat_w * 2))
+    } else {
+        (lat_h, lat_w)
+    };
+    if refine_denoise.is_some() && (!post_up_hw.0.is_multiple_of(2) || !post_up_hw.1.is_multiple_of(2)) {
+        return Err(format!(
+            "--refine-denoise requires even post-upscale latent dims for DiT 2x2 patching (got {}x{}); use --latent-upscaler alone for odd target sizes like 45x80 (1280x720) or target an even grid such as 44x80 (1280x704)",
+            post_up_hw.0, post_up_hw.1
+        ).into());
+    }
+    let cinematic_schedule = if beta57_2step {
+        Some(Schedule::beta57_2step(v_shift, a_shift).map_err(|e| format!("{e:?}"))?)
+    } else {
+        None
+    };
     // Authenticate the opt-in adapter before initializing GPU or loading encoders.
     let h5_adapters = match h5_path.as_deref() {
         Some(path) => rupokar_native::h5_loader::load(std::path::Path::new(path), std::path::Path::new(&dit_ckpt))?,
@@ -2750,15 +2936,16 @@ fn run_opencl_generate_av(args: &mut impl Iterator<Item = String>) -> Result<(),
     if phase_device_free.is_some() != phase_device_name.is_some() {
         return Err(usage.into());
     }
+    let opencl_stage = phase_memory::opencl_stage_for(lat_h, lat_w);
     let te_device_plan = if let Some(free) = phase_device_free {
         let cap = phase_memory::engine_cap(free, OpenCl::device_buffer_stats().2 as u64)?;
         OpenCl::set_device_buffer_limit(usize::try_from(cap)?)?;
-        Some(phase_memory::device_phase(cap, 0, phase_memory::OPENCL_STAGE, requested_vram_bytes as u64)?)
+        Some(phase_memory::device_phase(cap, 0, opencl_stage, requested_vram_bytes as u64)?)
     } else {
         None
     };
     let mut ocl = OpenCl::with_cache_on_device(
-        768 * 1024 * 1024,
+        opencl_stage as usize,
         te_device_plan.map_or(requested_vram_bytes, |p| p.cache_cap as usize),
         backend_host_bytes,
         phase_device_name.as_deref(),
@@ -2775,40 +2962,61 @@ fn run_opencl_generate_av(args: &mut impl Iterator<Item = String>) -> Result<(),
     let init_s = ocl_init_start.elapsed().as_secs_f64();
     let dev_name = ocl.info().device_name.clone();
 
-    let te_start = std::time::Instant::now();
-    let (context, te_cache_budget, te_cached_bytes) = if is_molmo_gguf {
-        let mut g = rupokar_native::gguf::Gguf::open(&te_ckpt, 32 * 1024 * 1024)?;
-        let ctx = text_encoder::encode_molmo2_gguf(&mut g, &ids, 128 * 1024 * 1024, |_| {})?;
-        (ctx, 0u64, 0usize)
+    let need_dit_run = init_latent_path.is_none() || refine_denoise.is_some();
+    let mut lat_h = lat_h;
+    let mut lat_w = lat_w;
+    let (context, te_cache_budget, te_cached_bytes, text_encode_s) = if !need_dit_run {
+        (Vec::new(), 0u64, 0usize, 0.0)
     } else {
-        let mut tc = Checkpoint::open(&te_ckpt, 32 * 1024 * 1024)?;
-        let budget = if phase_host_cache { phase_memory::configure_lazy(&mut tc, phase_cap()?)? } else { 0 };
-        let ctx =
-            text_encoder::encode_ph3_tokens_with_backend(&mut tc, &ids, 128 * 1024 * 1024, Some(&mut ocl), |_| {})?;
-        let cached = tc.cache_stats().0;
-        (ctx, budget, cached)
+        let te_start = std::time::Instant::now();
+        let (ctx, b, c_b) = if is_molmo_gguf {
+            let mut g = rupokar_native::gguf::Gguf::open(&te_ckpt, 32 * 1024 * 1024)?;
+            let ctx = text_encoder::encode_molmo2_gguf(&mut g, &ids, 128 * 1024 * 1024, |_| {})?;
+            (ctx, 0u64, 0usize)
+        } else {
+            let mut tc = Checkpoint::open(&te_ckpt, 32 * 1024 * 1024)?;
+            let budget = if phase_host_cache { phase_memory::configure_lazy(&mut tc, phase_cap()?)? } else { 0 };
+            let ctx =
+                text_encoder::encode_ph3_tokens_with_backend(&mut tc, &ids, 128 * 1024 * 1024, Some(&mut ocl), |_| {})?;
+            let cached = tc.cache_stats().0;
+            (ctx, budget, cached)
+        };
+        let s = te_start.elapsed().as_secs_f64();
+        if phase_device_free.is_some() {
+            eprintln!("PHASE text complete {:.3}s", s);
+        }
+        (ctx, b, c_b, s)
     };
-    let text_encode_s = te_start.elapsed().as_secs_f64();
-    if phase_device_free.is_some() {
-        eprintln!("PHASE text complete {:.3}s", text_encode_s);
-    }
     let te_peak_device_bytes = OpenCl::device_buffer_stats().1;
     ocl.clear_caches()?;
     ocl.reset_stats();
     ocl.peak_device_bytes = ocl.allocated_bytes();
     OpenCl::reset_device_buffer_peak();
 
-    let refs = encode_conditioning_refs(
-        &video_vae_ckpt,
-        lat_t,
-        lat_h,
-        lat_w,
-        first_frame_path.as_deref(),
-        last_frame_path.as_deref(),
-        ref_path.as_deref(),
-    )?;
+    if let Some(cap_path) = capture_activations_path.as_deref() {
+        let _ = cap_path;
+        let sha = sha256_file_hex(&dit_ckpt)?;
+        ocl.activation_capture = Some(rupokar_native::opencl::ActivationCapture::new(
+            sha,
+            format!("live_rupokar_opencl_{lat_t}x{lat_h}x{lat_w}_steps{steps}_seed{seed}"),
+        ));
+    }
 
-    let dit_device_plan = if te_device_plan.is_some() {
+    let refs = if need_dit_run && init_latent_path.is_none() {
+        encode_conditioning_refs(
+            &video_vae_ckpt,
+            lat_t,
+            lat_h,
+            lat_w,
+            first_frame_path.as_deref(),
+            last_frame_path.as_deref(),
+            ref_path.as_deref(),
+        )?
+    } else {
+        Vec::new()
+    };
+
+    let dit_device_plan = if te_device_plan.is_some() && init_latent_path.is_none() {
         let ref_count = rupokar_native::h3_denoiser::ref_tokens(&refs)?;
         let tokens = (context.len() / 5120)
             .checked_add(ref_count)
@@ -2821,7 +3029,7 @@ fn run_opencl_generate_av(args: &mut impl Iterator<Item = String>) -> Result<(),
         let arena = phase_memory::dit_arena_bytes(tokens).map_err(|e| {
             format!("DiT planning failed for {tokens} tokens: {e}. Use a shorter/smaller clip, fewer references, or restore the default scratch/chunk settings.")
         })?;
-        let p = phase_memory::device_phase(cap, arena, phase_memory::OPENCL_STAGE, requested_vram_bytes as u64)
+        let p = phase_memory::device_phase(cap, arena, opencl_stage, requested_vram_bytes as u64)
             .map_err(|e| format!("DiT memory admission failed: {e}; {tokens} tokens, arena {} MiB, engine cap {} MiB. Close other GPU workloads or choose a smaller supported clip/budget combination.", arena / phase_memory::MIB, cap / phase_memory::MIB))?;
         ocl.configure_phase_cache(p)?;
         Some(p)
@@ -2834,7 +3042,13 @@ fn run_opencl_generate_av(args: &mut impl Iterator<Item = String>) -> Result<(),
     let dit_cache_budget = if phase_host_cache { phase_cap()? } else { cache_bytes as u64 };
     let requested_prefetch = match std::env::var("RUPOKAR_LAYER_PREFETCH_MIB") {
         Ok(s) => s.parse::<u64>()?.checked_mul(1 << 20).ok_or("prefetch limit overflow")?,
-        Err(std::env::VarError::NotPresent) => 0,
+        Err(std::env::VarError::NotPresent) => {
+            if phase_host_cache && !prime_host_cache && dit_cache_budget >= (640 << 20) {
+                ((dit_cache_budget / 3) & !((1 << 20) - 1)).min(640 << 20)
+            } else {
+                0
+            }
+        }
         Err(e) => return Err(e.into()),
     };
     if requested_prefetch > 0 && !phase_host_cache {
@@ -2880,7 +3094,10 @@ fn run_opencl_generate_av(args: &mut impl Iterator<Item = String>) -> Result<(),
         c.set_cache_budget(cache_bytes, max_single);
     }
     c.reset_io_stats();
-    let schedule = if let Some(scale) = piflow_final_scale {
+    let schedule = if let Some(s) = cinematic_schedule {
+        eprintln!("BETA57_2STEP video={:?} audio={:?}", s.video(), s.audio());
+        s
+    } else if let Some(scale) = piflow_final_scale {
         Schedule::piflow(steps, v_shift, a_shift, scale).map_err(|e| format!("{e:?}"))?
     } else if let Some(p) = Pdd::from_checkpoint(&c)? {
         let n = p.grid().len() - 1;
@@ -2893,64 +3110,233 @@ fn run_opencl_generate_av(args: &mut impl Iterator<Item = String>) -> Result<(),
         Schedule::uniform(steps, v_shift, a_shift).map_err(|e| format!("{e:?}"))?
     };
 
-    let video_noise = gaussian_noise(24 * lat_t * lat_h * lat_w, seed);
-    let audio_noise = gaussian_noise(64 * audio_frames, seed ^ 0x9E37_79B9_7F4A_7C15);
-    let mut model =
-        Model::with_opencl_full(&mut c, &context, [24, lat_t, lat_h, lat_w], audio_frames, &mut ocl, 128 * 1024 * 1024);
-    model.refs = refs;
-    model.ref_seed = seed;
-    model.set_h5(h5_adapters)?;
-    model.set_lora(lora_adapters)?;
-    model.set_gpu_lora(gpu_lora_stack)?;
-    if let Some(th) = teacache_thresh {
-        model.set_teacache(th, steps)?;
+    let (
+        h5_adapters,
+        lora_adapters,
+        mut gpu_lora_stack,
+        moe_bank,
+        mut out,
+        sampling_s,
+        mut calls,
+        mut refine_s,
+        mut blocks_s,
+        mut head_s,
+        mut packed_projections,
+        mut step_seconds,
+        mut h5_calls,
+        mut lora_calls,
+        mut gpu_lora_calls,
+        mut moe_chunk_calls,
+        mut moe_residual_calls,
+        teacache_computed,
+        teacache_reused,
+        mut dit_peak_device_bytes,
+    ) = if let Some(init_path) = init_latent_path.as_deref() {
+        let (iv, [ic, it, ih, iw], ia) = read_f32_latents_safetensors(init_path)?;
+        if ic != 24 || it != lat_t || ih != lat_h || iw != lat_w {
+            return Err(format!("--init-latent shape [24,{lat_t},{lat_h},{lat_w}] mismatch: got [{ic},{it},{ih},{iw}]").into());
+        }
+        let audio = match ia {
+            Some((av, [ac, af])) if ac == 64 && af == audio_frames => av,
+            Some((_, ash)) => return Err(format!("--init-latent audio shape mismatch: expected [64,{audio_frames}], got {ash:?}").into()),
+            None => vec![0.0f32; 64 * audio_frames],
+        };
+        (
+            h5_adapters, lora_adapters, gpu_lora_stack, moe_bank,
+            Latents { video: iv, audio }, 0.0, 0, 0.0, 0.0, 0.0, 0, Vec::new(), 0, 0, 0, 0, 0, 0, 0, 0usize,
+        )
+    } else {
+        let video_noise = gaussian_noise(24 * lat_t * lat_h * lat_w, seed);
+        let audio_noise = gaussian_noise(64 * audio_frames, seed ^ 0x9E37_79B9_7F4A_7C15);
+        let mut model =
+            Model::with_opencl_full(&mut c, &context, [24, lat_t, lat_h, lat_w], audio_frames, &mut ocl, 128 * 1024 * 1024);
+        model.refs = refs;
+        model.ref_seed = seed;
+        model.set_h5(h5_adapters)?;
+        model.set_lora(lora_adapters)?;
+        model.set_gpu_lora(gpu_lora_stack)?;
+        if let Some(th) = teacache_thresh {
+            model.set_teacache(th, steps)?;
+        }
+        if let Some(bank) = moe_bank {
+            model.set_moe(bank)?;
+        }
+        let sample_start = std::time::Instant::now();
+        let out = sampling::sample(&mut model, &schedule, Latents { video: video_noise, audio: audio_noise }, || false)
+            .map_err(|e| format!("{e:?} {:?}", model.last_error))?;
+        let sampling_s = sample_start.elapsed().as_secs_f64();
+        let (calls, refine_s, blocks_s, head_s, packed_projections, step_seconds) = (
+            model.calls,
+            model.refine_s,
+            model.blocks_s,
+            model.head_s,
+            model.packed_projections,
+            model.step_seconds.clone(),
+        );
+        let h5_calls = model.h5_calls();
+        let lora_calls = model.lora_calls();
+        let gpu_lora_calls = model.gpu_lora_calls();
+        let (teacache_computed, teacache_reused) = model.teacache_counts();
+        let computed_calls = calls.saturating_sub(teacache_reused);
+        let moe_chunk_calls = model.moe_calls();
+        let moe_residual_calls = model.moe_residual_calls();
+        if moe_residual_calls < computed_calls.checked_mul(moe_residual_layers).ok_or("MoE residual count overflow")?
+            || moe_residual_calls > moe_chunk_calls
+        {
+            return Err("MoE residual execution count mismatch".into());
+        }
+        if moe_chunk_calls < computed_calls.checked_mul(moe_layers).ok_or("MoE count overflow")? {
+            return Err("MoE execution count mismatch".into());
+        }
+        if Some(lora_calls) != computed_calls.checked_mul(lora_count) {
+            return Err("LoRA projection call count mismatch".into());
+        }
+        if h5_calls != computed_calls * h5_blocks {
+            return Err("H5 correction call count mismatch".into());
+        }
+        let (h5_a, lora_a, mut gpu_l, moe_b) = model.take_adapters();
+        gpu_l.calls = 0;
+        drop(model);
+        let dit_peak_device_bytes = OpenCl::device_buffer_stats().1;
+        (
+            h5_a, lora_a, gpu_l, moe_b,
+            out, sampling_s, calls, refine_s, blocks_s, head_s, packed_projections, step_seconds, h5_calls,
+            lora_calls, gpu_lora_calls, moe_chunk_calls, moe_residual_calls, teacache_computed, teacache_reused,
+            dit_peak_device_bytes,
+        )
+    };
+    if let Some(save_path) = save_latent_path.as_deref() {
+        write_f32_latents_safetensors(
+            save_path,
+            &out.video,
+            [24, lat_t, lat_h, lat_w],
+            Some((&out.audio, [64, audio_frames])),
+        )?;
     }
-    if let Some(bank) = moe_bank {
-        model.set_moe(bank)?;
+
+    let mut upscale_s = 0.0f64;
+    let mut upscaler_peak_device_bytes = 0usize;
+    if let Some(up_path) = latent_upscaler_path.as_deref() {
+        ocl.clear_caches()?;
+        OpenCl::reset_device_buffer_peak();
+        let mut uc = Checkpoint::open(up_path, 32 << 20)?;
+        let up_start = std::time::Instant::now();
+        let up_video = rupokar_native::latent_upscaler::upscale_opencl(
+            &mut uc,
+            &mut ocl,
+            &out.video,
+            [lat_t, lat_h, lat_w],
+            [post_up_hw.0, post_up_hw.1],
+        )?;
+        upscale_s = up_start.elapsed().as_secs_f64();
+        upscaler_peak_device_bytes = OpenCl::device_buffer_stats().1;
+        out.video = up_video;
+        lat_h = post_up_hw.0;
+        lat_w = post_up_hw.1;
+        ocl.clear_caches()?;
+        eprintln!(
+            "PHASE latent_upscale complete -> [24,{lat_t},{lat_h},{lat_w}] in {upscale_s:.2}s peak {:.1} MiB",
+            upscaler_peak_device_bytes as f64 / (1024.0 * 1024.0)
+        );
     }
-    let sample_start = std::time::Instant::now();
-    let out = sampling::sample(&mut model, &schedule, Latents { video: video_noise, audio: audio_noise }, || false)
-        .map_err(|e| format!("{e:?} {:?}", model.last_error))?;
-    let sampling_s = sample_start.elapsed().as_secs_f64();
-    let (calls, refine_s, blocks_s, head_s, packed_projections, step_seconds) = (
-        model.calls,
-        model.refine_s,
-        model.blocks_s,
-        model.head_s,
-        model.packed_projections,
-        model.step_seconds.clone(),
-    );
-    let h5_calls = model.h5_calls();
-    let lora_calls = model.lora_calls();
-    let gpu_lora_calls = model.gpu_lora_calls();
-    let (teacache_computed, teacache_reused) = model.teacache_counts();
-    let computed_calls = calls.saturating_sub(teacache_reused);
-    let moe_chunk_calls = model.moe_calls();
-    let moe_residual_calls = model.moe_residual_calls();
-    if moe_residual_calls < computed_calls.checked_mul(moe_residual_layers).ok_or("MoE residual count overflow")?
-        || moe_residual_calls > moe_chunk_calls
-    {
-        return Err("MoE residual execution count mismatch".into());
+
+    let mut refine_sampling_s = 0.0f64;
+    let mut refine_peak_device_bytes = 0usize;
+    if let Some(sigma_start) = refine_denoise {
+        ocl.clear_caches()?;
+        OpenCl::reset_device_buffer_peak();
+        let ref_refs = encode_conditioning_refs(
+            &video_vae_ckpt,
+            lat_t,
+            lat_h,
+            lat_w,
+            first_frame_path.as_deref(),
+            last_frame_path.as_deref(),
+            ref_path.as_deref(),
+        )?;
+        if te_device_plan.is_some() {
+            let ref_count = rupokar_native::h3_denoiser::ref_tokens(&ref_refs)?;
+            let tokens = (context.len() / 5120)
+                .checked_add(ref_count)
+                .and_then(|v| {
+                    lat_t.checked_mul(lat_h / 2).and_then(|w| w.checked_mul(lat_w / 2)).and_then(|w| v.checked_add(w))
+                })
+                .and_then(|v| audio_frames.checked_mul(2).and_then(|w| v.checked_add(w)))
+                .ok_or("Refine DiT token overflow")?;
+            let cap = OpenCl::device_buffer_stats().2 as u64;
+            let arena = phase_memory::dit_arena_bytes(tokens)?;
+            let p = phase_memory::device_phase(cap, arena, opencl_stage, requested_vram_bytes as u64)?;
+            ocl.configure_phase_cache(p)?;
+            eprintln!("PHASE refine denoiser admitted tokens={} {:?}", tokens, p);
+        }
+        let ref_sched = Schedule::partial(refine_steps, sigma_start, v_shift, a_shift).map_err(|e| format!("{e:?}"))?;
+        let sv0 = ref_sched.video()[0];
+        let sa0 = ref_sched.audio()[0];
+        let vid_eps = gaussian_noise(out.video.len(), seed.wrapping_add(1000));
+        for (x, e) in out.video.iter_mut().zip(vid_eps) {
+            *x = (1.0 - sv0) * *x + sv0 * e;
+        }
+        let saved_audio = out.audio.clone();
+        let aud_eps = gaussian_noise(out.audio.len(), seed.wrapping_add(2000) ^ 0x9E37_79B9_7F4A_7C15);
+        for (x, e) in out.audio.iter_mut().zip(aud_eps) {
+            *x = (1.0 - sa0) * *x + sa0 * e;
+        }
+        gpu_lora_stack.calls = 0;
+        let mut ref_model =
+            Model::with_opencl_full(&mut c, &context, [24, lat_t, lat_h, lat_w], audio_frames, &mut ocl, 128 * 1024 * 1024);
+        ref_model.refs = ref_refs;
+        ref_model.ref_seed = seed.wrapping_add(1000);
+        ref_model.set_h5(h5_adapters)?;
+        ref_model.set_lora(lora_adapters)?;
+        ref_model.set_gpu_lora(gpu_lora_stack)?;
+        if let Some(bank) = moe_bank {
+            ref_model.set_moe(bank)?;
+        }
+        let r_start = std::time::Instant::now();
+        out = sampling::sample(&mut ref_model, &ref_sched, out, || false)
+            .map_err(|e| format!("{e:?} {:?}", ref_model.last_error))?;
+        refine_sampling_s = r_start.elapsed().as_secs_f64();
+        out.audio = saved_audio;
+        calls += ref_model.calls;
+        refine_s += ref_model.refine_s;
+        blocks_s += ref_model.blocks_s;
+        head_s += ref_model.head_s;
+        packed_projections += ref_model.packed_projections;
+        step_seconds.extend(ref_model.step_seconds.iter().copied());
+        h5_calls += ref_model.h5_calls();
+        lora_calls += ref_model.lora_calls();
+        gpu_lora_calls += ref_model.gpu_lora_calls();
+        moe_chunk_calls += ref_model.moe_calls();
+        moe_residual_calls += ref_model.moe_residual_calls();
+        drop(ref_model);
+        refine_peak_device_bytes = OpenCl::device_buffer_stats().1;
+        dit_peak_device_bytes = dit_peak_device_bytes.max(refine_peak_device_bytes);
+        eprintln!(
+            "PHASE refine complete {refine_sampling_s:.2}s peak {:.1} MiB",
+            refine_peak_device_bytes as f64 / (1024.0 * 1024.0)
+        );
     }
-    if moe_chunk_calls < computed_calls.checked_mul(moe_layers).ok_or("MoE count overflow")? {
-        return Err("MoE execution count mismatch".into());
+
+    let mut captured_samples = 0usize;
+    let mut captured_layers = 0usize;
+    if let (Some(cap_path), Some(cap)) = (capture_activations_path.as_deref(), ocl.activation_capture.take()) {
+        captured_samples = cap.sample_count();
+        captured_layers = cap.layer_count();
+        let tmp = format!("{cap_path}.part-{}", std::process::id());
+        std::fs::write(&tmp, serde_json::to_string_pretty(&cap.to_json_value())?)?;
+        std::fs::rename(&tmp, cap_path)?;
+        eprintln!("CAPTURED {captured_samples} real H3 activations across {captured_layers} layers -> {cap_path}");
     }
-    if Some(lora_calls) != computed_calls.checked_mul(lora_count) {
-        return Err("LoRA projection call count mismatch".into());
-    }
-    if h5_calls != computed_calls * h5_blocks {
-        return Err("H5 correction call count mismatch".into());
-    }
-    drop(model);
-    let dit_peak_device_bytes = OpenCl::device_buffer_stats().1;
+
     let (vram_hits, host_hits, misses) = (ocl.vram_cache_hits, ocl.host_cache_hits, ocl.cache_misses);
     let (ckpt_read_bytes, ckpt_read_calls) = c.io_stats();
     let ckpt_read_s = c.io_read_s();
     let dit_cached_bytes = c.cache_stats().0;
+    let (dit_retained_slabs, dit_retained_slab_bytes, dit_retained_slab_hits) = c.retained_slab_stats();
     if phase_device_free.is_some() {
         eprintln!(
-            "PHASE denoiser complete {:.3}s routed_chunks={} residual_chunks={}",
-            sampling_s, moe_chunk_calls, moe_residual_calls
+            "PHASE denoiser complete {:.3}s",
+            sampling_s + refine_sampling_s
         );
     }
     drop(c);
@@ -2969,14 +3355,28 @@ fn run_opencl_generate_av(args: &mut impl Iterator<Item = String>) -> Result<(),
         }
         _ => None,
     };
+    let decode_start = std::time::Instant::now();
+    // Headers only: no weight cache is allocated before the joint admission.
+    let mut ac = Checkpoint::open(&audio_vae_ckpt, 32 * 1024 * 1024)?;
+    let mut vc = Checkpoint::open(&video_vae_ckpt, 32 * 1024 * 1024)?;
+    let is_sol_vae = rupokar_native::video_vae::decoder_layout(vc.tensors())? == ("decoder.blocks", 24);
     let (vae_tile, vae_device_plan) = if te_device_plan.is_some() {
-        let (tile, p) = phase_memory::video_phase(
-            OpenCl::device_buffer_stats().2 as u64,
-            requested_vram_bytes as u64,
-            phase_memory::OPENCL_STAGE,
-            [lat_t, lat_h, lat_w],
-            forced_vae_tile,
-        )?;
+        let (tile, p) = if is_sol_vae && forced_vae_tile.is_none() {
+            phase_memory::sol_vae_phase(
+                OpenCl::device_buffer_stats().2 as u64,
+                requested_vram_bytes as u64,
+                opencl_stage,
+                [lat_t, lat_h, lat_w],
+            )?
+        } else {
+            phase_memory::video_phase(
+                OpenCl::device_buffer_stats().2 as u64,
+                requested_vram_bytes as u64,
+                opencl_stage,
+                [lat_t, lat_h, lat_w],
+                forced_vae_tile,
+            )?
+        };
         ocl.configure_phase_cache(p)?;
         (tile, Some(p))
     } else {
@@ -2990,12 +3390,8 @@ fn run_opencl_generate_av(args: &mut impl Iterator<Item = String>) -> Result<(),
     };
 
     if let Some(p) = vae_device_plan {
-        eprintln!("PHASE decode admitted tile={} {:?}", vae_tile, p);
+        eprintln!("PHASE decode admitted tile={} sol_vae={} {:?}", vae_tile, is_sol_vae, p);
     }
-    let decode_start = std::time::Instant::now();
-    // Headers only: no weight cache is allocated before the joint admission.
-    let mut ac = Checkpoint::open(&audio_vae_ckpt, 32 * 1024 * 1024)?;
-    let mut vc = Checkpoint::open(&video_vae_ckpt, 32 * 1024 * 1024)?;
     let (audio_cache_budget, video_cache_budget) = if phase_host_cache {
         let (a, v) =
             phase_memory::split_decode_cache(phase_cap()?, phase_memory::payload(&ac)?, phase_memory::payload(&vc)?)?;
@@ -3105,6 +3501,15 @@ fn run_opencl_generate_av(args: &mut impl Iterator<Item = String>) -> Result<(),
         "packed_projections": packed_projections,
     });
     if let Some(obj) = report.as_object_mut() {
+        obj.insert("upscale_s".into(), serde_json::json!(upscale_s));
+        obj.insert("upscaler_peak_device_bytes".into(), serde_json::json!(upscaler_peak_device_bytes));
+        obj.insert("refine_sampling_s".into(), serde_json::json!(refine_sampling_s));
+        obj.insert("refine_peak_device_bytes".into(), serde_json::json!(refine_peak_device_bytes));
+        obj.insert("captured_activation_samples".into(), serde_json::json!(captured_samples));
+        obj.insert("captured_activation_layers".into(), serde_json::json!(captured_layers));
+        obj.insert("dit_retained_slabs".into(), serde_json::json!(dit_retained_slabs));
+        obj.insert("dit_retained_slab_bytes".into(), serde_json::json!(dit_retained_slab_bytes));
+        obj.insert("dit_retained_slab_hits".into(), serde_json::json!(dit_retained_slab_hits));
         obj.insert("gpu_lora_files".into(), serde_json::json!(gpu_lora_files));
         obj.insert("gpu_lora_targets".into(), serde_json::json!(gpu_lora_targets));
         obj.insert("gpu_lora_calls".into(), serde_json::json!(gpu_lora_calls));

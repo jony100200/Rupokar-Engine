@@ -8,7 +8,7 @@
 
 Rupokar is an inference engine, not a graphical editor. Run it directly, integrate its local job API, or connect it to ComfyUI. Keep your models, reference files and generated media on your own machine.
 
-[Download v0.1.0 preview](https://github.com/jony100200/Rupokar-Engine/releases/tag/v0.1.0) · [Quick start](docs/GETTING_STARTED.md) · [Model downloads](docs/MODEL_DOWNLOADS.md) · [Features](FEATURES.md) · [Prompting guide](docs/IMAGE_PROMPTING_GUIDE.md)
+[Download v0.1.0 preview](https://github.com/jony100200/Rupokar-Engine/releases/tag/v0.1.0) · [Quick start](docs/GETTING_STARTED.md) · [Model downloads](docs/MODEL_DOWNLOADS.md) · [Features](FEATURES.md) · [Prompting guide](docs/IMAGE_PROMPTING_GUIDE.md) · [Roadmap](ROADMAP.md) · [Release notes](RELEASE_NOTES.md)
 
 ## What it creates
 
@@ -71,7 +71,7 @@ Your result is written to the configured output directory. See [Getting started]
 | FLUX.2 Klein Base 4B | Image creation / editing | Existing exact local checkpoint required; public KS/Ojon weight downloads pending |
 | Choloman | Character-reference video | Existing local checkpoint required; public download pending |
 
-A measured 4 GiB video budget on a 24 GB Arc Pro B60 is not a physical 4 GB GPU qualification. Native NVIDIA audiovisual video is not qualified. Additional recipes are experimental or require external components; consult the [features guide](FEATURES.md) before downloading models. Linux source is provided; the initial portable binary release targets Windows x86-64.
+On a physical **4 GB RTX 3050 Laptop**, Anima, Z-Image Turbo W4A8, and FLUX.2 Klein 4B run natively on CUDA, and 5-second MiniMax H3 talking video with audio runs through OpenCL (about 25 min on the 4 GB laptop; about 3–4 min on Intel Arc Pro B60). Headless laptop GPUs automatically keep a 0.3 GB VRAM margin (`RUPOKAR_VRAM_MARGIN_GB` overrides). Native CUDA video is planned for a future update. Linux source is provided; portable binary releases target Windows x86-64.
 
 ## Measured native video example
 

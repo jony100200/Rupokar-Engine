@@ -429,6 +429,7 @@ fn adhoc_plan(
         budget_gb,
         ram_gb: 0.0,
         engine_args: Vec::new(),
+        engine_env: Default::default(),
     })
 }
 

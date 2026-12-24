@@ -16,6 +16,9 @@ pub struct Gpu {
     /// Dedicated memory in use by every process, when it can be read.
     pub used_mb: Option<u64>,
     pub integrated: bool,
+    /// Whether a monitor is attached to this card, when known. A laptop's NVIDIA card
+    /// usually has none: the integrated GPU drives the screen.
+    pub display: Option<bool>,
     /// Free memory by nvidia-smi for the same card, as a cross-check of `used_mb`.
     pub smi_free_mb: Option<u64>,
     id: GpuId,
@@ -42,6 +45,7 @@ impl Gpu {
             total_mb,
             used_mb: Some(used_mb),
             integrated: false,
+            display: None,
             smi_free_mb: None,
             id: GpuId::Unknown,
         }
@@ -53,6 +57,11 @@ impl Gpu {
 
     pub fn free_gb(&self) -> Option<f64> {
         self.used_mb.map(|used| self.total_mb.saturating_sub(used) as f64 / MB_PER_GB)
+    }
+
+    /// VRAM to keep free on this card on top of a job: see [`crate::choose::vram_margin_gb`].
+    pub fn margin_gb(&self) -> f64 {
+        crate::choose::vram_margin_gb(self.display)
     }
 
     /// Read the card's usage again, for sampling during a run.
@@ -184,6 +193,7 @@ fn smi_gpu(gpu: SmiGpu) -> Gpu {
         total_mb: gpu.total_mb,
         used_mb: Some(gpu.used_mb),
         integrated: false,
+        display: None,
         smi_free_mb: None,
         id: GpuId::NvidiaIndex(gpu.index),
     }
@@ -215,6 +225,7 @@ fn gpus() -> Vec<Gpu> {
                 total_mb: adapter.dedicated_mb,
                 used_mb: usage.get(&adapter.luid).copied(),
                 integrated: adapter.integrated,
+                display: Some(adapter.display),
                 smi_free_mb: twin.map(|g| g.total_mb.saturating_sub(g.used_mb)),
                 id: GpuId::Luid(adapter.luid.0, adapter.luid.1),
             }
@@ -256,6 +267,7 @@ fn sysfs_cards(nvidia_covered: bool) -> Vec<Gpu> {
             total_mb: 0,
             used_mb: None,
             integrated: false,
+            display: None,
             smi_free_mb: None,
             id: GpuId::Unknown,
         });
@@ -285,6 +297,8 @@ mod windows_gpu {
         pub dedicated_mb: u64,
         pub luid: (u32, u32),
         pub integrated: bool,
+        /// A monitor is attached (DXGI lists an output).
+        pub display: bool,
     }
 
     const MIB: u64 = 1024 * 1024;
@@ -309,6 +323,8 @@ mod windows_gpu {
                 dedicated_mb: desc.DedicatedVideoMemory as u64 / MIB,
                 luid: (desc.AdapterLuid.HighPart as u32, desc.AdapterLuid.LowPart),
                 integrated: shares_system_memory(&adapter),
+                // SAFETY: plain COM call; only success is looked at.
+                display: unsafe { adapter.EnumOutputs(0) }.is_ok(),
             });
         }
         found
@@ -393,6 +409,7 @@ mod tests {
             total_mb: 0,
             used_mb: None,
             integrated: false,
+            display: None,
             smi_free_mb: None,
             id: GpuId::Unknown,
         };

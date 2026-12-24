@@ -334,7 +334,7 @@ fn collect_loras(roots: &[std::path::PathBuf]) -> Vec<String> {
     found.into_iter().collect()
 }
 
-/// Live machine + recipe + LoRA inventory for frontends (`Porosh`, `Probaho`, CLI).
+/// Live machine + recipe + LoRA inventory for frontends (ComfyUI, compatible UIs, CLI).
 fn catalog(shared: &Shared) -> Value {
     let cfg = &shared.setup.config;
     let machine = (shared.setup.probe)();
@@ -357,7 +357,7 @@ fn catalog(shared: &Shared) -> Value {
         .map(|(id, r)| {
             let files_ok = models.resolve(r);
             let best = machine.gpus.iter().find_map(|g| {
-                let usable = g.free_gb()? - crate::choose::VRAM_MARGIN_GB;
+                let usable = g.free_gb()? - g.margin_gb();
                 r.best_fit(&g.name, usable, machine.ram_free_gb).map(|m| (g.name.as_str(), m))
             });
             json!({

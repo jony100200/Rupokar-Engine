@@ -1,0 +1,53 @@
+name = "Choloman MiniMax H3 FITQ 200L (Ojon LDLQ W4A8 + Source W6A8, Beta57 2-Step + Sol24), video with sound"
+roles = ["video", "quality"]
+tasks = ["t2v", "i2v", "ref2v"]
+sigma_max = 1.0
+
+[files]
+diffusion-model = [
+    "diffusion_models/Choloman-Ojon-FITQ-200L.safetensors",
+    "**/Choloman-Ojon-FITQ-200L.safetensors",
+]
+llm = [
+    "text_encoders/Molmo2-8B-H3Encoder-Ojon-Q6_K.gguf",
+    "**/Molmo2-8B-H3Encoder-Ojon-Q6_K.gguf",
+]
+tokenizer = [
+    "text_encoders/Molmo2-8B-Minimax-H3/tokenizer.json",
+    "**/Molmo2-8B-*/tokenizer.json",
+    "text_encoders/tokenizer.json",
+    "**/text_encoders/tokenizer.json",
+]
+vae = [
+    "vae/MiniMax-H3/minimax_h3_sol_vae_int8_convrot.safetensors",
+    "**/minimax_h3_sol_vae_int8_convrot.safetensors",
+]
+audio-vae = [
+    "vae/MiniMax/minimax_h3_audio_vae_fp32.safetensors",
+    "**/minimax_h3_audio_vae_fp32.safetensors",
+]
+
+[generate]
+steps = 2
+cfg_scale = 1.0
+sampler = "euler"
+width = 512
+height = 288
+frames = 124
+fps = 24
+
+# 512 x 288 x 124 frames (5.17 s @ 24 fps + 32 kHz stereo audio), Beta57 2-step + Sparse FA2 (tau=5.0)
+# under 4 GiB cap on Intel Arc Pro B60 (118 LDLQ W4A8 + 82 Source W6A8, 0 ALS fallback).
+# Measured 2026-12-18: wall 171.78 s, OS dedicated VRAM peak 1.86 GiB (88.1 MiB shared).
+[[measured]]
+date = "2026-12-18"
+card = "Arc Pro B60 24 GB"
+gpu_match = "Arc"
+backend = "opencl"
+engine = "rupokar-native (OpenCL DPAS64 + FITQ 200L + Beta57 2-Step + Sparse FA2 + Sol24)"
+budget_gb = 4
+warm_s = 171.8
+vram_gb = 1.9
+ram_gb = 2.0
+label = "Supported"
+engine_args = ["--beta57-2step", "--sparse-attn", "5.0", "--phase-host-cache"]

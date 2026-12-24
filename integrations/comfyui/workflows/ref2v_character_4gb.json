@@ -17,18 +17,21 @@
       "inputs": [{"name": "ref_image", "type": "IMAGE", "link": 1}],
       "widgets_values": [
         "http://127.0.0.1:1234",
-        "choloman-h3-w4a8-sol24",
+        "choloman-h3-fitq-200l-sol24",
         "ref2v",
         "The person from the reference image sits at a bright window cafe table, gently lifting a warm ceramic coffee cup and smiling naturally as they say: \"Good morning.\"",
         448,
         768,
         39,
-        8,
+        4,
         42,
         0.0,
-        0.0,
+        5.0,
         "",
-        1.0
+        0.7,
+        "",
+        1.0,
+        false
       ]
     },
     {

@@ -1,0 +1,98 @@
+ggml-vulkan: bind pinned host tensors directly
+
+With weights streamed from RAM (graph-cut segments), some intermediate tensors
+live in pinned Vulkan_Host buffers. ggml-vulkan read their CPU buffer context as
+a device buffer and crashed (0xC0000005 in ggml_vk_add). They are real
+VkBuffers, so bind them directly. CUDA does not need this: the card addresses
+pinned memory itself. Paths are inside the ggml submodule.
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 1905a4c6..8f95cff9 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -5788,6 +5788,7 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec_id(ggml_backend_vk_context
+     return ctx->device->pipeline_dequant_mul_mat_vec_id_f32[dmmv_wg][a_type];
+ }
+ 
++bool ggml_backend_buffer_is_vk(ggml_backend_buffer_t buffer);
+ vk_subbuffer ggml_vk_tensor_subbuffer(
+     const ggml_backend_vk_context * ctx, const ggml_tensor * tensor, bool allow_misalign) {
+ 
+@@ -5796,6 +5797,18 @@ vk_subbuffer ggml_vk_tensor_subbuffer(
+     if (ctx->device->uma) {
+         ggml_vk_host_get(ctx->device, tensor->data, buffer, offset);
+     }
++    if (!buffer) {
++        if (tensor->buffer == nullptr || !ggml_backend_buffer_is_vk(tensor->buffer)) {
++            // Pinned Vulkan_Host buffers (graph-cut segment outputs) are real VkBuffers:
++            // bind them directly instead of reading a CPU buffer context as a device one.
++            ggml_vk_host_get(ctx->device, tensor->data, buffer, offset);
++            if (!buffer) {
++                fprintf(stderr, "non-vulkan tensor '%s' op=%s buffer=%s\n", tensor->name, ggml_op_name(tensor->op),
++                    tensor->buffer ? ggml_backend_buffer_name(tensor->buffer) : "null");
++                GGML_ABORT("non-vulkan tensor in vulkan graph");
++            }
++        }
++    }
+     if (!buffer) {
+         auto buf_ctx = (ggml_backend_vk_buffer_context *)tensor->buffer->context;
+         buffer = buf_ctx->dev_buffer;
+@@ -6462,7 +6475,7 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context* ctx, vk_context& subc
+     bool src0_uma = false;
+     bool src1_uma = false;
+ 
+-    if (ctx->device->uma) {
++    if (ctx->device->uma || !ggml_backend_buffer_is_vk(src0->buffer) || !ggml_backend_buffer_is_vk(src1->buffer)) {
+         ggml_vk_host_get(ctx->device, src0->data, d_Qx, qx_buf_offset);
+         ggml_vk_host_get(ctx->device, src1->data, d_Qy, qy_buf_offset);
+         src0_uma = d_Qx != nullptr;
+@@ -7501,7 +7514,7 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context&
+     bool src0_uma = false;
+     bool src1_uma = false;
+ 
+-    if (ctx->device->uma) {
++    if (ctx->device->uma || !ggml_backend_buffer_is_vk(src0->buffer) || !ggml_backend_buffer_is_vk(src1->buffer)) {
+         ggml_vk_host_get(ctx->device, src0->data, d_Qx, qx_buf_offset);
+         ggml_vk_host_get(ctx->device, src1->data, d_Qy, qy_buf_offset);
+         src0_uma = d_Qx != nullptr;
+@@ -10094,7 +10107,7 @@ void ggml_vk_multi_add(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_c
+         offset[i] = 0;
+         uma[i] = false;
+ 
+-        if (ctx->device->uma) {
++        if (ctx->device->uma || !ggml_backend_buffer_is_vk(tensors[i]->buffer)) {
+             ggml_vk_host_get(ctx->device, tensors[i]->data, buf[i], offset[i]);
+             uma[i] = buf[i] != nullptr;
+         }
+@@ -11180,7 +11193,7 @@ void ggml_vk_rms_norm(ggml_backend_vk_context * ctx, vk_context& subctx, const s
+             offset[i] = 0;
+             uma[i] = false;
+ 
+-            if (ctx->device->uma) {
++            if (ctx->device->uma || !ggml_backend_buffer_is_vk(tensors[i]->buffer)) {
+                 ggml_vk_host_get(ctx->device, tensors[i]->data, buf[i], offset[i]);
+                 uma[i] = buf[i] != nullptr;
+             }
+@@ -12548,11 +12561,18 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
+             }
+             auto n_base = vk_tensor_offset(node) + node->view_offs;
+             auto n_size = ggml_nbytes(node);
+-            ggml_backend_vk_buffer_context * a_buf_ctx = (ggml_backend_vk_buffer_context *)node->buffer->context;
+-            vk_buffer a_buf = a_buf_ctx->dev_buffer;
++            auto const &dev_buf_of = [&](const ggml_tensor * t) -> vk_buffer {
++                if (t->buffer != nullptr && ggml_backend_buffer_is_vk(t->buffer)) {
++                    return ((ggml_backend_vk_buffer_context *)t->buffer->context)->dev_buffer;
++                }
++                vk_buffer hb = nullptr;
++                size_t ho = 0;
++                ggml_vk_host_get(ctx->device, t->data, hb, ho);
++                return hb;
++            };
++            vk_buffer a_buf = dev_buf_of(node);
+             for (auto &other : unsynced_nodes) {
+-                ggml_backend_vk_buffer_context * o_buf_ctx = (ggml_backend_vk_buffer_context *)other->buffer->context;
+-                vk_buffer o_buf = o_buf_ctx->dev_buffer;
++                vk_buffer o_buf = dev_buf_of(other);
+                 if (a_buf == o_buf) {
+                     auto o_base = vk_tensor_offset(other) + other->view_offs;
+                     auto o_size = ggml_nbytes(other);

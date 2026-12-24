@@ -1,6 +1,6 @@
 //! `rupokar doctor`: this machine, and what each recipe was measured to do on its cards.
 
-use crate::choose::{self, VRAM_MARGIN_GB};
+use crate::choose::{self, HEADLESS_VRAM_MARGIN_GB, VRAM_MARGIN_GB};
 use crate::config::Config;
 use crate::recipe::{self, Measured, ModelDirs};
 use crate::{config, machine};
@@ -19,7 +19,11 @@ pub fn doctor(config: &Config, all_cards: bool) -> Result<()> {
     let machine = machine::probe(all_cards);
     println!("RAM   {:>6.1} GB free of {:.1} GB", machine.ram_free_gb, machine.ram_total_gb);
     for gpu in &machine.gpus {
-        let kind = if gpu.integrated { "  (integrated)" } else { "" };
+        let kind = match (gpu.integrated, gpu.display) {
+            (true, _) => "  (integrated)".to_string(),
+            (false, Some(false)) => format!("  (no monitor attached: {} GB margin)", gpu.margin_gb()),
+            _ => String::new(),
+        };
         let check = match gpu.smi_free_mb {
             Some(free) => format!("  (nvidia-smi: {:.1} GB free)", free as f64 / 1024.0),
             None => String::new(),
@@ -47,7 +51,7 @@ pub fn doctor(config: &Config, all_cards: bool) -> Result<()> {
         for (id, recipe) in &recipes {
             let roles = format!("[{}]", recipe.roles.join(", "));
             let tiers: Vec<&Measured> = recipe.measured.iter().filter(|m| m.applies_to(&gpu.name)).collect();
-            let usable = gpu.free_gb().map(|free| free - VRAM_MARGIN_GB);
+            let usable = gpu.free_gb().map(|free| free - gpu.margin_gb());
             let fit = usable.and_then(|usable| recipe.best_fit(&gpu.name, usable, machine.ram_free_gb));
             let line = match fit {
                 Some(tier) => format!(
@@ -107,6 +111,8 @@ pub fn doctor(config: &Config, all_cards: bool) -> Result<()> {
             println!("Tools   WARNING: ffmpeg not found on PATH (video recipes need ffmpeg to mux MP4).");
         }
     }
-    println!("A setting fits when its VRAM leaves {VRAM_MARGIN_GB} GB of the card free and its RAM is free.");
+    println!(
+        "A setting fits when its VRAM leaves {VRAM_MARGIN_GB} GB of the card free ({HEADLESS_VRAM_MARGIN_GB} GB on a card with no monitor attached; RUPOKAR_VRAM_MARGIN_GB sets it) and its RAM is free."
+    );
     Ok(())
 }

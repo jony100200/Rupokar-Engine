@@ -132,3 +132,18 @@ vram_gb = 3.8
 ram_gb = 8.5
 label = "Supported"
 engine_args = ["--mmap"]
+
+# 4 GB laptop card (RTX 3050 Laptop, CUDA, AVX2 build for arch 86), weights over the LAN.
+# Same prompt, seeds and size as the RTX 4060 Ti run: SSIM 0.986-0.995 against it.
+[[measured]]
+date = "2026-12-24"
+card = "RTX 3050 Laptop 4 GB"
+gpu_match = "RTX 3050 Laptop"
+backend = "cuda"
+engine = "stable-diffusion.cpp a3c49b13 + Rupokar patches 0001-0007 (AVX2, CUDA arch 86)"
+budget_gb = 4
+warm_s = 20.6
+vram_gb = 2.5
+ram_gb = 4.2
+label = "Supported"
+engine_env = { SD_DISABLE_OS_VRAM_PROBE = "1" }

@@ -49,6 +49,19 @@ impl Schedule {
         base.push(0.0);
         Self::from_base(&base, video_shift, audio_shift)
     }
+    /// Beta(0.5, 0.7) two-step schedule on the 1000-point H3 base grid (`[1.0, 0.362, 0.0]`).
+    /// Matches ComfyUI's rounded indices `[999, 361]` plus terminal zero.
+    pub fn beta57_2step(video_shift: f32, audio_shift: f32) -> Result<Self, Error> {
+        Self::from_base(&[1.0, 0.362, 0.0], video_shift, audio_shift)
+    }
+    /// Compatible partial-denoise schedule starting from `start_base` in `(0, 1]` down to `0.0`.
+    pub fn partial(steps: usize, start_base: f32, video_shift: f32, audio_shift: f32) -> Result<Self, Error> {
+        if steps == 0 || steps > 100_000 || !start_base.is_finite() || start_base <= 0.0 || start_base > 1.0 {
+            return Err(Error::InvalidSchedule);
+        }
+        let base: Vec<f32> = (0..=steps).map(|i| start_base * (1.0 - i as f32 / steps as f32)).collect();
+        Self::from_base(&base, video_shift, audio_shift)
+    }
     pub fn from_base(base: &[f32], v: f32, a: f32) -> Result<Self, Error> {
         if base.len() < 2
             || base.last() != Some(&0.0)
@@ -163,6 +176,21 @@ pub fn sample(
 mod tests {
     use super::*;
     #[test]
+    fn beta57_two_step_matches_h3_reference_grid() {
+        let s = Schedule::beta57_2step(12.0, 3.0).unwrap();
+        assert_eq!(s.video().len(), 3);
+        assert_eq!(s.audio().len(), 3);
+        assert_eq!(s.video()[0], 1.0);
+        assert_eq!(s.audio()[0], 1.0);
+        assert!((s.video()[1] - (12.0 * 0.362 / (1.0 + 11.0 * 0.362))).abs() < 1e-6);
+        assert!((s.audio()[1] - (3.0 * 0.362 / (1.0 + 2.0 * 0.362))).abs() < 1e-6);
+        assert_eq!(s.video()[2], 0.0);
+        assert_eq!(s.audio()[2], 0.0);
+        assert!(Schedule::beta57_2step(f32::NAN, 3.0).is_err());
+        assert!(Schedule::beta57_2step(12.0, 0.0).is_err());
+        assert_ne!(s.video(), Schedule::uniform(2, 12.0, 3.0).unwrap().video());
+    }
+    #[test]
     fn owned_euler_matches_reference() {
         let values = [
             0.,
@@ -250,6 +278,10 @@ mod tests {
     }
     #[test]
     fn executes_all_steps() {
+        let p = Schedule::partial(2, 0.35, 12.0, 3.0).unwrap();
+        assert!((p.video()[0] - (12.0f64 * 0.35 / (1.0 + 11.0 * 0.35)) as f32).abs() < 1e-6);
+        assert_eq!(p.video()[2], 0.0);
+        assert!(Schedule::partial(2, 0.0, 12.0, 3.0).is_err());
         let s = Schedule::uniform(4, 12.0, 3.0).unwrap();
         let mut model = Constant { calls: 0 };
         let out = sample(&mut model, &s, Latents { video: vec![3.0], audio: vec![2.0] }, || false).unwrap();

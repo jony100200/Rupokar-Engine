@@ -9,18 +9,21 @@
       "size": [420, 380],
       "widgets_values": [
         "http://127.0.0.1:1234",
-        "minimax-h3-fl2va-int4-sol24",
+        "minimax-h3-fl2va-int4-4step-sol24",
         "t2v",
         "Shot 1: A barista slides a steaming latte across a sunlit wooden cafe counter and says: \"Welcome in! Your fresh latte is ready.\"",
         512,
         288,
         39,
-        8,
+        4,
         77,
-        0.15,
         0.0,
+        5.0,
         "",
-        1.0
+        0.7,
+        "",
+        1.0,
+        false
       ]
     },
     {
@@ -38,18 +41,21 @@
       "inputs": [{"name": "first_frame", "type": "IMAGE", "link": 2}],
       "widgets_values": [
         "http://127.0.0.1:1234",
-        "minimax-h3-fl2va-int4-sol24",
+        "minimax-h3-fl2va-int4-4step-sol24",
         "flf2v",
         "Shot 2: Continuing directly from the first frame, the smiling barista raises her right hand in a friendly wave and says: \"Have a wonderful morning!\"",
         512,
         288,
         39,
-        8,
+        4,
         78,
-        0.15,
         0.0,
+        5.0,
         "",
-        1.0
+        0.7,
+        "",
+        1.0,
+        false
       ]
     },
     {

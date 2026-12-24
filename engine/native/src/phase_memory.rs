@@ -263,7 +263,18 @@ pub fn configure_lazy(c: &mut Checkpoint, budget: u64) -> Result<u64, Error> {
 // reservations, not a prediction of driver/context memory.
 pub const MIB: u64 = 1 << 20;
 pub const OPENCL_STAGE: u64 = 768 * MIB;
-pub const MAX_DIT_TOKENS_CHUNKED: usize = 16384;
+pub const OPENCL_STAGE_SMALL: u64 = 512 * MIB;
+
+/// Staging allowance matching the CUDA rule: 512 MiB for latent sides <= 32
+/// (e.g. 512x288, 512x512) and 768 MiB for larger resolutions.
+pub const fn opencl_stage_for(lat_h: usize, lat_w: usize) -> u64 {
+    if lat_h <= 32 && lat_w <= 32 {
+        OPENCL_STAGE_SMALL
+    } else {
+        OPENCL_STAGE
+    }
+}
+pub const MAX_DIT_TOKENS_CHUNKED: usize = 40_960;
 // Match the qualified host defaults even when the native executable is launched directly.
 pub const DEFAULT_DIT_DOTS_MIB: usize = 64;
 pub const DEFAULT_FFN_CHUNK_TOKENS: usize = 512;
@@ -353,10 +364,12 @@ pub fn dit_arena_bytes_with_limits(
     let per_tok = 2 * 5376 * 4 + 8 + 48 * 2 * 4;
     let tok_bytes = t.checked_mul(per_tok).ok_or(Error::Budget)?;
     let p_bytes = p_elems.checked_mul(4).ok_or(Error::Budget)?;
-    let m_bytes = m_elems.checked_mul(9).ok_or(Error::Budget)?;
+    let mid_bytes = m_elems.checked_mul(4).ok_or(Error::Budget)?;
+    let rot_elems = t.min(ffn_tok).checked_mul(14336).ok_or(Error::Budget)?;
+    let rot_bytes = rot_elems.checked_mul(5).ok_or(Error::Budget)?;
     let dots_bytes = dots.checked_mul(4).ok_or(Error::Budget)?;
     let fixed = 4 * 18 * 5376 * 4 + 4 * 16 * 4 + (3 * 5376 + 2 * 128) * 4;
-    add(add(add(tok_bytes, p_bytes)?, add(m_bytes, dots_bytes)?)?, fixed)
+    add(add(add(tok_bytes, p_bytes)?, add(add(mid_bytes, rot_bytes)?, dots_bytes)?)?, fixed)
 }
 pub fn dit_arena_bytes(tokens: usize) -> Result<u64, Error> {
     let dots_mib = match std::env::var("RUPOKAR_DIT_DOTS_MIB") {
@@ -377,6 +390,32 @@ pub fn vae_arena_bytes(tokens: usize) -> Result<u64, Error> {
     }
     let per = 2 * 2048 * 4 + 2 * 8192 * 4 + 3 * 2048 * 4 + 2 * 8192 * 4 + 8192 + 8 + 24 * 2 * 4;
     add((tokens as u64).checked_mul(per).ok_or(Error::Budget)?, 64 * 4)
+}
+pub const SOL_VAE_CHUNK_ROWS: usize = 1024;
+/// Exact GPU arena bytes for token-chunked overlap-free Sol-H3-VAE at latent spatial size `[h, w]`.
+pub fn sol_vae_arena_bytes(h: usize, w: usize) -> Result<u64, Error> {
+    if h == 0 || w == 0 || h > 90 || w > 120 {
+        return Err(Error::Budget);
+    }
+    let slot_rows = (5u64).checked_mul(h as u64).and_then(|v| v.checked_mul(w as u64)).and_then(|v| v.checked_add(5)).ok_or(Error::Budget)?;
+    let chunk_rows = slot_rows.min(SOL_VAE_CHUNK_ROWS as u64);
+    let slot_bytes = slot_rows.checked_mul(73_920).ok_or(Error::Budget)?;
+    let chunk_bytes = chunk_rows.checked_mul(180_424).ok_or(Error::Budget)?;
+    add(add(slot_bytes, chunk_bytes)?, 256 + 4 * MIB)
+}
+pub fn sol_vae_phase(
+    cap: u64,
+    requested_cache: u64,
+    stage: u64,
+    lat: [usize; 3],
+) -> Result<(usize, DevicePhase), Error> {
+    if lat.contains(&0) {
+        return Err(Error::Invalid("latent shape"));
+    }
+    let arena = sol_vae_arena_bytes(lat[1], lat[2])?;
+    let p = device_phase(cap, arena, stage, requested_cache)?;
+    let tile = lat[1].max(lat[2]).saturating_mul(16).max(256);
+    Ok((tile, p))
 }
 pub fn device_phase(cap: u64, arena: u64, stage: u64, requested_cache: u64) -> Result<DevicePhase, Error> {
     // One backend staging allowance, one independent raw-weight fallback,
@@ -492,6 +531,16 @@ mod tests {
         let arena = dit_arena_bytes_with_limits(tokens, DEFAULT_DIT_DOTS_MIB * (1 << 20), DEFAULT_FFN_CHUNK_TOKENS).unwrap();
         let cap = engine_cap(4096 * MIB, u64::MAX).unwrap();
         assert!(device_phase(cap, arena, OPENCL_STAGE, 2048 * MIB).is_ok());
+        assert_eq!(opencl_stage_for(18, 32), OPENCL_STAGE_SMALL);
+        assert_eq!(opencl_stage_for(36, 64), OPENCL_STAGE);
+        // 4 GB laptop envelope (3187.5 MiB engine cap, 971.8 MiB DiT arena):
+        // 512 MiB staging frees 512 MiB for resident DiT weights while staying <= cap.
+        let laptop_cap = 3_342_336_000u64;
+        let laptop_arena = 1_019_018_400u64;
+        let p_old = device_phase(laptop_cap, laptop_arena, OPENCL_STAGE, laptop_cap).unwrap();
+        let p_new = device_phase(laptop_cap, laptop_arena, opencl_stage_for(18, 32), laptop_cap).unwrap();
+        assert_eq!(p_new.cache_cap - p_old.cache_cap, 512 * MIB);
+        assert!(p_new.arena + p_new.workspace_reserve + p_new.cache_cap <= laptop_cap);
         let full_hd = dit_arena_bytes_with_limits(1831, 0, 0).unwrap();
         let chunked_hd = dit_arena_bytes_with_limits(1831, 64 * (1 << 20), 512).unwrap();
         assert!(
@@ -517,6 +566,10 @@ mod tests {
             }
         }
         assert!(video_phase(128 * MIB, 0, OPENCL_STAGE, [7, 32, 32], None).is_err());
+        let (_tile_576, sol_576) = sol_vae_phase(cap, 2048 * MIB, OPENCL_STAGE, [37, 36, 64]).unwrap();
+        assert!(sol_576.arena + sol_576.workspace_reserve + sol_576.cache_cap <= cap);
+        let (_tile_720, sol_720) = sol_vae_phase(cap, 2048 * MIB, OPENCL_STAGE, [37, 45, 80]).unwrap();
+        assert!(sol_720.arena + sol_720.workspace_reserve + sol_720.cache_cap <= cap);
     }
     #[test]
     fn ring_matches_oracle() {

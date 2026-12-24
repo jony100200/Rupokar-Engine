@@ -557,6 +557,115 @@ impl SolGeometry {
     }
 }
 
+/// TileShare grid analysis for 36-block tiled VAE decoding: measures how many
+/// overlapping spatial border patches exist and maps unique `[y, x]` coordinates.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TileSharePlan {
+    pub unique_patches: usize,
+    pub total_tile_patches: usize,
+    pub reused_patches: usize,
+    pub visit_ratio: f64,
+}
+
+impl TileSharePlan {
+    pub fn analyze(lat_h: usize, lat_w: usize, tile_px: usize, overlap_px: usize) -> Result<Self, Error> {
+        use crate::vae_plan::Axis;
+        let ys = Axis::new(lat_h * PATCH, tile_px, overlap_px)?;
+        let xs = Axis::new(lat_w * PATCH, tile_px, overlap_px)?;
+        let th = ys.length / PATCH;
+        let tw = xs.length / PATCH;
+        let tiles = ys.starts.len() * xs.starts.len();
+        let unique = lat_h * lat_w;
+        let total = tiles * th * tw;
+        Ok(Self {
+            unique_patches: unique,
+            total_tile_patches: total,
+            reused_patches: total.saturating_sub(unique),
+            visit_ratio: total as f64 / unique as f64,
+        })
+    }
+}
+
+/// Embed all unique `[count, lat_h, lat_w]` spatial voxels once (`1.00x` visits)
+/// so overlapping `TileShare` tiles gather exact Layer-0 inputs with zero recompute.
+pub fn embed_unique_window(
+    latent: &[f32],
+    source: [usize; 3],
+    window: std::ops::Range<usize>,
+    weights: &EmbedWeights<'_>,
+) -> Result<Vec<f32>, Error> {
+    let [t, h, w] = source;
+    if source.contains(&0) || window.is_empty() || window.len() > 7 || h > 90 || w > 120 {
+        return Err(bad());
+    }
+    let plane = h * w;
+    let total_tokens = t.checked_mul(plane).ok_or(Error::Budget)?;
+    let unique = window.len().min(t.saturating_sub(window.start).max(1));
+    let mut out = Vec::new();
+    out.try_reserve_exact(window.len() * plane * HIDDEN).map_err(|_| Error::Budget)?;
+    out.resize(window.len() * plane * HIDDEN, 0.0f32);
+    let q = weights;
+    let mut z = [0.0f32; 24];
+    let mut p = [0.0f32; 24];
+    for ti in 0..unique {
+        let src_t = (window.start + ti).min(t - 1);
+        for pos in 0..plane {
+            let at = src_t * plane + pos;
+            for (c, v) in z.iter_mut().enumerate() {
+                *v = latent[c * total_tokens + at] * q.std[c] + q.mean[c];
+            }
+            for (r, (dst, weight)) in p.iter_mut().zip(q.post.as_chunks::<24>().0).enumerate() {
+                *dst = dot24(&z, weight) + q.post_bias[r];
+            }
+            let row = &mut out[(ti * plane + pos) * HIDDEN..(ti * plane + pos + 1) * HIDDEN];
+            for ((dst, weight), &bias) in row.iter_mut().zip(q.embed.as_chunks::<24>().0).zip(q.embed_bias) {
+                *dst = dot24(&p, weight) + bias;
+            }
+            if row.iter().any(|v| !v.is_finite()) {
+                return Err(bad());
+            }
+        }
+    }
+    let plane_vals = plane * HIDDEN;
+    for i in unique..window.len() {
+        out.copy_within((i - 1) * plane_vals..i * plane_vals, i * plane_vals);
+    }
+    Ok(out)
+}
+
+pub fn gather_tile_from_shared(
+    shared: &[f32],
+    window_len: usize,
+    lat_h: usize,
+    lat_w: usize,
+    y0: usize,
+    x0: usize,
+    th: usize,
+    tw: usize,
+    registers: &[f32],
+    out: &mut [f32],
+) -> Result<(), Error> {
+    let patches = window_len * th * tw;
+    if shared.len() != window_len * lat_h * lat_w * HIDDEN
+        || out.len() != (patches + 5) * HIDDEN
+        || registers.len() != 4 * HIDDEN
+        || y0 + th > lat_h
+        || x0 + tw > lat_w
+    {
+        return Err(bad());
+    }
+    for ti in 0..window_len {
+        for dy in 0..th {
+            let src_off = ((ti * lat_h + y0 + dy) * lat_w + x0) * HIDDEN;
+            let dst_off = ((ti * th + dy) * tw) * HIDDEN;
+            out[dst_off..dst_off + tw * HIDDEN].copy_from_slice(&shared[src_off..src_off + tw * HIDDEN]);
+        }
+    }
+    out[patches * HIDDEN..(patches + 4) * HIDDEN].copy_from_slice(registers);
+    out[(patches + 4) * HIDDEN..].fill(0.0);
+    Ok(())
+}
+
 fn catalog_with_proj(
     tensors: &std::collections::BTreeMap<String, crate::checkpoint::Info>,
     proj_rows: usize,
@@ -1665,5 +1774,48 @@ mod tests {
                 assert_eq!(flushed, (0..g.nb).collect::<Vec<_>>(), "parity {parity} must flush every block once");
             }
         }
+    }
+    #[test]
+    fn tileshare_eliminates_duplicate_border_embeddings_bit_exact() {
+        let plan = TileSharePlan::analyze(45, 80, 256, 64).unwrap();
+        assert_eq!(plan.unique_patches, 3600);
+        assert!(plan.visit_ratio > 1.98 && plan.visit_ratio < 2.0, "visit_ratio={}", plan.visit_ratio);
+        let [t, h, w] = [7usize, 24usize, 32usize];
+        let latent: Vec<f32> = (0..24 * t * h * w).map(|i| ((i * 17 % 97) as f32 - 48.0) * 0.03).collect();
+        let mean = [0.1f32; 24];
+        let std = [1.2f32; 24];
+        let post: Vec<f32> = (0..24 * 24).map(|i| ((i % 19) as f32 - 9.0) * 0.05).collect();
+        let post_bias = [0.02f32; 24];
+        let embed: Vec<f32> = (0..HIDDEN * 24).map(|i| ((i % 31) as f32 - 15.0) * 0.01).collect();
+        let embed_bias = [0.01f32; HIDDEN];
+        let registers = [0.05f32; 4 * HIDDEN];
+        let ew = EmbedWeights {
+            mean: &mean,
+            std: &std,
+            post: &post,
+            post_bias: &post_bias,
+            embed: &embed,
+            embed_bias: &embed_bias,
+            registers: &registers,
+        };
+        let win = 3..7;
+        let shared = embed_unique_window(&latent, [t, h, w], win.clone(), &ew).unwrap();
+        let (th, tw, y0, x0) = (16usize, 16usize, 8usize, 12usize);
+        let mut tile_stage = vec![0.0f32; 24 * (t - 3) * th * tw];
+        let plane = h * w;
+        let patch = th * tw;
+        for (ch, dst) in tile_stage.chunks_exact_mut((t - 3) * patch).enumerate() {
+            for (i, frame) in dst.chunks_exact_mut(patch).enumerate() {
+                for (row, out) in frame.chunks_exact_mut(tw).enumerate() {
+                    let off = (ch * t + 3 + i) * plane + (y0 + row) * w + x0;
+                    out.copy_from_slice(&latent[off..off + tw]);
+                }
+            }
+        }
+        let mut ref_hid = vec![0.0f32; (win.len() * th * tw + 5) * HIDDEN];
+        embed_window(&tile_stage, [t - 3, th, tw], 0..win.len(), &ew, &mut ref_hid).unwrap();
+        let mut got_hid = vec![0.0f32; ref_hid.len()];
+        gather_tile_from_shared(&shared, win.len(), h, w, y0, x0, th, tw, &registers, &mut got_hid).unwrap();
+        assert!(ref_hid.iter().zip(&got_hid).all(|(a, b)| a.to_bits() == b.to_bits()));
     }
 }

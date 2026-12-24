@@ -20,6 +20,8 @@ const FEATURES: &str = include_str!("../FEATURES.md");
 const GUIDE: &str = include_str!("../docs/IMAGE_PROMPTING_GUIDE.md");
 const START: &str = include_str!("../docs/GETTING_STARTED.md");
 const MODEL_SOURCES: &str = include_str!("../docs/MODEL_DOWNLOADS.md");
+const ROADMAP: &str = include_str!("../ROADMAP.md");
+const RELEASE_NOTES: &str = include_str!("../RELEASE_NOTES.md");
 const MODELS_MANIFEST: &str = include_str!("../integrations/models-manifest.toml");
 const ENGINE_LICENSES: &str = include_str!("../engine/LICENSES.txt");
 
@@ -123,6 +125,8 @@ fn entries(host: &Path, config: &Config) -> Result<Vec<Entry>> {
     entries.push(text("docs/IMAGE_PROMPTING_GUIDE.md", GUIDE));
     entries.push(text("docs/GETTING_STARTED.md", START));
     entries.push(text("docs/MODEL_DOWNLOADS.md", MODEL_SOURCES));
+    entries.push(text("ROADMAP.md", ROADMAP));
+    entries.push(text("RELEASE_NOTES.md", RELEASE_NOTES));
     entries.push(text("integrations/comfyui/README.md", include_str!("../integrations/comfyui/README.md")));
     entries.push(text("integrations/comfyui/__init__.py", include_str!("../integrations/comfyui/__init__.py")));
     entries.push(text("integrations/comfyui/nodes.py", include_str!("../integrations/comfyui/nodes.py")));
@@ -246,6 +250,8 @@ mod tests {
             "LICENSE",
             "README.md",
             "docs/IMAGE_PROMPTING_GUIDE.md",
+        "ROADMAP.md",
+        "RELEASE_NOTES.md",
             "docs/GETTING_STARTED.md",
             "docs/MODEL_DOWNLOADS.md",
             "integrations/comfyui/nodes.py",

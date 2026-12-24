@@ -194,7 +194,7 @@ impl ExpertPlan{
 /// Explicit experimental hybrid bank. Routed layers must not receive dense-trained
 /// residuals or dense-shape LoRA factors; the expert's own rank-64 LoRA is internal.
 struct RowPool{file:Checkpoint,ids:Vec<usize>}
-/// S91 residuals calibrated against S55 routed packed outputs, never dense RC1.
+/// Experimental residuals calibrated against routed packed student outputs.
 /// Deliberately pinned to the measured student identities; layer 15 was fitted to
 /// a different pooled/requantized student and must not be loaded here.
 const S55_BASE:&str="BD0019DF7857150FF962697B5B1B332A62EFA6E5C17ADD40AE2FD246160CBE49";

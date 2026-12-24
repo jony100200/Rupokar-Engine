@@ -58,7 +58,7 @@ All links below point to pinned Hugging Face revisions whose files were verified
 | Video VAE | `vae/MiniMax-H3/minimax_h3_sol_vae_int8_convrot.safetensors` | [Comfy-Org/MiniMax-H3](https://huggingface.co/Comfy-Org/MiniMax-H3/blob/4b53a3519143/vae/minimax_h3_sol_vae_int8_convrot.safetensors) | `a742069ba173bc3aba64cf8d8289d073e0818f2753f2fc2768f0342645089682` |
 | Audio VAE | `vae/MiniMax/minimax_h3_audio_vae_fp32.safetensors` | [Comfy-Org/MiniMax-H3](https://huggingface.co/Comfy-Org/MiniMax-H3/blob/4b53a3519143/vae/minimax_h3_audio_vae_fp32.safetensors) | `8e505d95dd1561d47abd43d4238fd40d9bb1ae9e147ed0a4cba778d76ae4db48` |
 
-The 8-step turbo profile uses the same base, encoder, tokenizer, and VAEs with `loras/Minimax h3/minimax_h3_fl2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors` (upstream 8-step LoRA available in [Comfy-Org/MiniMax-H3](https://huggingface.co/Comfy-Org/MiniMax-H3/tree/4b53a3519143/loras)). The custom Choloman Ref2V checkpoint is not yet a public download.
+The 8-step turbo profile uses the same base, encoder, tokenizer, and VAEs with `loras/Minimax h3/minimax_h3_fl2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors` (upstream 8-step LoRA available in [Comfy-Org/MiniMax-H3](https://huggingface.co/Comfy-Org/MiniMax-H3/tree/4b53a3519143/loras)). The custom Choloman (চলমান) FITQ/Ref2V checkpoint is not yet a public download.
 
 ## File placement
 

@@ -53,14 +53,18 @@ pub fn latent_grid(width: u32, height: u32, frames: u32, fps: u32) -> Result<Lat
 
 /// Device VRAM cap in MiB, honoring the smaller of the recipe budget and usable free VRAM.
 pub fn cap_mib(plan: &Plan) -> Result<u64> {
-    let max_gb = choose::max_vram_gb(plan.budget_gb, plan.card.free_gb()).map_err(|why| anyhow!(why))?;
+    let max_gb =
+        choose::max_vram_gb(plan.budget_gb, plan.card.free_gb(), plan.card.margin_gb()).map_err(|why| anyhow!(why))?;
     Ok(((max_gb * 1024.0).round() as u64).max(1024))
 }
 
-/// Dense host cache budget in MiB for `--prime-host-cache`, bounded by live free RAM.
+/// Dense host cache budget in MiB for `--prime-host-cache` or `--phase-host-cache`,
+/// bounded by live free RAM so repeated DiT steps can retain layer slabs without swapping.
 pub fn dense_mib(plan: &Plan, free_ram_mib: u64) -> u64 {
     if plan.engine_args.iter().any(|arg| arg == "--prime-host-cache") {
         free_ram_mib.saturating_sub(3072).clamp(1024, 7168)
+    } else if plan.engine_args.iter().any(|arg| arg == "--phase-host-cache") {
+        free_ram_mib.saturating_sub(3584).clamp(1024, 12288)
     } else {
         1024
     }
@@ -111,6 +115,7 @@ pub struct VideoRequest {
     pub loras: Vec<(PathBuf, f32)>,
     pub teacache: Option<f64>,
     pub sparse_attn: Option<f32>,
+    pub beta57_2step: bool,
 }
 
 /// Decode standard Base64 (ignoring ASCII whitespace and optional `data:...;base64,` prefix).
@@ -354,6 +359,13 @@ pub fn parse_job_request(task: Task, params: &Value, recipe: &Recipe) -> Result<
         None | Some(Value::Null) => 42,
         Some(v) => v.as_i64().ok_or_else(|| refuse("invalid_params", "`seed` must be an integer"))?,
     };
+    let beta57_2step = match params.get("beta57_2step") {
+        None | Some(Value::Null) => false,
+        Some(v) => v.as_bool().ok_or_else(|| refuse("invalid_params", "`beta57_2step` must be a boolean"))?,
+    };
+    if beta57_2step && steps != 2 {
+        return Err(refuse("invalid_params", "`beta57_2step` requires `steps` = 2"));
+    }
     let teacache = match params.get("teacache") {
         None | Some(Value::Null) => None,
         Some(v) => {
@@ -405,6 +417,7 @@ pub fn parse_job_request(task: Task, params: &Value, recipe: &Recipe) -> Result<
         loras: Vec::new(),
         teacache,
         sparse_attn,
+        beta57_2step,
     })
 }
 
@@ -439,7 +452,9 @@ pub fn build_command_for_request(
     ensure!(plan.recipe.is_video(), "native backend only runs video recipes");
     let grid = latent_grid(request.width, request.height, request.frames, request.fps)?;
     let cap = cap_mib(plan)?;
-    let vram_mib = (cap / 2).max(1024);
+    // Pass the full admitted cap as requested cache; phase_memory::device_phase
+    // clamps cache_cap to (engine_cap - arena - workspace_reserve).
+    let vram_mib = cap;
     let dense = dense_mib(plan, free_ram_mib);
     let seed_u64 = u64::try_from(request.seed).unwrap_or_else(|_| request.seed.unsigned_abs());
 
@@ -518,6 +533,9 @@ pub fn build_command_for_request(
     if let Some(tau) = request.sparse_attn {
         command.args(["--sparse-attn", &tau.to_string()]);
     }
+    if request.beta57_2step && !engine_args.iter().any(|a| *a == "--beta57-2step") {
+        command.arg("--beta57-2step");
+    }
     if let Some((_, lora_path)) = plan.files.iter().find(|(k, _)| k == "lora") {
         command.arg("--lora").arg(format!("{}@1.0", lora_path.display()));
     }
@@ -548,7 +566,10 @@ pub fn build_command_for_request(
     command.env("RUPOKAR_DEVICE_CAP_MIB", cap.to_string());
     default_env(&mut command, "RUPOKAR_DIT_DOTS_MIB", "64");
     default_env(&mut command, "RUPOKAR_FFN_CHUNK_TOKENS", "512");
-    default_env(&mut command, "RUPOKAR_LAYER_PREFETCH_MIB", "640");
+    // Cap default layer prefetch to 1/3 of the host cache (max 640 MiB) so tight-RAM
+    // machines keep at least 2/3 of their host cache persistent between steps.
+    let prefetch_mib = (dense / 3).min(640);
+    default_env(&mut command, "RUPOKAR_LAYER_PREFETCH_MIB", &prefetch_mib.to_string());
     default_env(&mut command, "RUPOKAR_VRAM_PIN_PREFIX", "1");
 
     Ok((command, work, cap))
@@ -582,6 +603,7 @@ pub fn build_command(
         loras: Vec::new(),
         teacache: None,
         sparse_attn: None,
+        beta57_2step: false,
     };
     build_command_for_request(engine, plan, &request, output_mp4, work_dir, free_ram_mib, extra)
 }
@@ -653,6 +675,7 @@ pub fn run_clip(
         loras: loras.to_vec(),
         teacache,
         sparse_attn,
+        beta57_2step: false,
     };
     let (mut command, work, cap) =
         build_command_for_request(engine, plan, &request, output_mp4, &work_dir, free_ram_mib, extra)?;
@@ -833,6 +856,7 @@ fps = 24
             budget_gb,
             ram_gb: 8.0,
             engine_args: engine_args.iter().map(|s| (*s).to_string()).collect(),
+            engine_env: Default::default(),
         }
     }
 
@@ -869,7 +893,7 @@ fps = 24
         assert_eq!(args[3], "rain alley");
         assert_eq!(args[4], "m/dit.safetensors");
         assert_eq!(args[5], "8");
-        assert_eq!(args[11], "2048");
+        assert_eq!(args[11], "4096");
         assert_eq!(args[13], "7168");
         assert_eq!(&args[14..18], ["12", "18", "32", "65"]);
         assert_eq!(args[18], "42");
@@ -879,6 +903,9 @@ fps = 24
         assert!(args.contains(&"4096".to_string()));
         assert!(args.contains(&"Intel(R) Arc(TM) Pro B60 Graphics".to_string()));
         assert_eq!(dense_mib(&plan, 5120), 2048, "tight host RAM scales down primed dense cache");
+        let phase_only = sample_plan(&["--phase-host-cache"], Some(4.0), 20480);
+        assert_eq!(dense_mib(&phase_only, 24576), 12288, "phase host cache scales up to 12 GiB on ample free RAM");
+        assert_eq!(dense_mib(&phase_only, 6144), 2560, "phase host cache keeps >= 3.5 GiB OS headroom");
         assert_eq!(dense_mib(&sample_plan(&[], Some(4.0), 20480), 16384), 1024);
     }
 
@@ -937,8 +964,18 @@ fps = 24
                 loras: Vec::new(),
                 teacache: None,
                 sparse_attn: None,
+                beta57_2step: false,
             }
         );
+        let b57 = parse_job_request(
+            Task::T2v,
+            &json!({"prompt": "hi", "steps": 2, "beta57_2step": true, "sparse_attn": 5.0}),
+            &plan.recipe,
+        )
+        .unwrap();
+        assert!(b57.beta57_2step);
+        assert_eq!(b57.sparse_attn, Some(5.0));
+        assert!(parse_job_request(Task::T2v, &json!({"prompt": "hi", "steps": 4, "beta57_2step": true}), &plan.recipe).is_err(), "beta57 needs 2 steps");
         assert!(parse_job_request(Task::T2v, &json!({"frames": 22}), &plan.recipe).is_err(), "missing prompt");
         assert!(parse_job_request(Task::T2v, &json!({"prompt": "x", "frames": 40}), &plan.recipe).is_err(), "bad 17k+5");
         assert!(parse_job_request(Task::T2v, &json!({"prompt": "x", "steps": 99}), &plan.recipe).is_err(), "steps > 32");

@@ -164,6 +164,9 @@ pub struct Checkpoint {
     tensors: BTreeMap<String, Info>,
     metadata: BTreeMap<String, String>,
     cache: HashMap<String, Vec<u8>>,
+    retained_slabs: HashMap<usize, crate::layer_prefetch::Slab>,
+    active_layer: Option<usize>,
+    retained_slab_hits: u64,
     cache_used: usize,
     cache_budget: usize,
     cache_max_tensor: usize,
@@ -235,6 +238,9 @@ impl Checkpoint {
             tensors,
             metadata,
             cache: HashMap::new(),
+            retained_slabs: HashMap::new(),
+            active_layer: None,
+            retained_slab_hits: 0,
             cache_used: 0,
             cache_budget: 0,
             cache_max_tensor: 0,
@@ -307,14 +313,21 @@ impl Checkpoint {
         self.cache_max_tensor = max_single_tensor;
         if budget == 0 || max_single_tensor == 0 {
             self.cache.clear();
+            self.retained_slabs.clear();
             self.cache_used = 0;
             return;
         }
         self.cache.retain(|_, v| v.len() <= max_single_tensor);
-        self.cache_used = self.cache.values().map(Vec::len).sum();
+        let tensor_bytes: usize = self.cache.values().map(Vec::len).sum();
+        let slab_bytes: usize = self.retained_slabs.values().map(crate::layer_prefetch::Slab::byte_len).sum();
+        self.cache_used = tensor_bytes.saturating_add(slab_bytes);
         if self.cache_used > budget {
-            self.cache.clear();
-            self.cache_used = 0;
+            self.retained_slabs.clear();
+            self.cache_used = tensor_bytes;
+            if self.cache_used > budget {
+                self.cache.clear();
+                self.cache_used = 0;
+            }
         }
     }
     /// Explicitly fill one immutable tensor in the shared host cache. Unlike
@@ -343,13 +356,14 @@ impl Checkpoint {
         self.prefetch_budget=bytes;Ok(())
     }
     pub fn begin_layer_prefetch(&mut self,count:usize)->Result<(),Error>{
+        self.active_layer=None;
         if self.prefetch_budget==0{return Ok(());}
         if self.prefetch.is_some()||count==0||count>50{return Err(Error::Invalid("layer prefetch count"));}
         let slot=self.prefetch_budget/2;
         let mut groups=vec![crate::layer_prefetch::Group::new();count];
         for(name,t)in &self.tensors{
             let Some(i)=name.strip_prefix("blocks.").and_then(|s|s.split('.').next()).and_then(|s|s.parse::<usize>().ok())else{continue};
-            if i>=count||self.cache.contains_key(name)||t.bytes()==0{continue;}
+            if i>=count||self.cache.contains_key(name)||self.retained_slabs.contains_key(&i)||t.bytes()==0{continue;}
             groups[i].push((name.clone(),self.start+t.data_offsets[0],usize::try_from(t.bytes()).map_err(|_|Error::Budget)?));
         }
         // Oversize layers bypass read-ahead and retain existing bounded reads.
@@ -364,16 +378,48 @@ impl Checkpoint {
         self.prefetch=Some(crate::layer_prefetch::Feeder::start(other.file,groups,slot)?);Ok(())
     }
     pub fn activate_layer(&mut self,layer:usize)->Result<(),Error>{
+        let prev_layer=self.active_layer;
         if let Some(f)=&mut self.prefetch{
-            let(b,n,t)=f.advance(layer)?;
+            let prev_bytes=f.active_read_bytes();
+            let can_retain=prev_layer.is_some_and(|p|!self.retained_slabs.contains_key(&p))
+                && prev_bytes>0
+                && prev_bytes<=self.cache_budget.saturating_sub(self.cache_used);
+            let(b,n,t,retained)=f.advance_with_retain(layer,can_retain)?;
+            if let (Some(p),Some(slab))=(prev_layer,retained){
+                self.cache_used=self.cache_used.saturating_add(slab.byte_len());
+                self.retained_slabs.insert(p,slab);
+            }
             self.read_bytes=self.read_bytes.checked_add(b).ok_or(Error::Budget)?;
             self.read_calls=self.read_calls.checked_add(n).ok_or(Error::Budget)?;
             // Includes overlapping worker I/O, not exclusive elapsed wall time.
             self.read_ns+=t;
         }
+        self.active_layer=Some(layer);
+        if self.retained_slabs.contains_key(&layer){
+            self.retained_slab_hits=self.retained_slab_hits.saturating_add(1);
+        }
         Ok(())
     }
-    pub fn end_layer_prefetch(&mut self){self.prefetch.take();}
+    pub fn end_layer_prefetch(&mut self){
+        if let (Some(last),Some(f))=(self.active_layer.take(),self.prefetch.as_mut()){
+            let bytes=f.active_read_bytes();
+            if !self.retained_slabs.contains_key(&last)
+                && bytes>0
+                && bytes<=self.cache_budget.saturating_sub(self.cache_used)
+            {
+                if let Some(slab)=f.take_active(){
+                    self.cache_used=self.cache_used.saturating_add(slab.byte_len());
+                    self.retained_slabs.insert(last,slab);
+                }
+            }
+        }
+        self.active_layer=None;
+        self.prefetch.take();
+    }
+    pub fn retained_slab_stats(&self) -> (usize, usize, u64) {
+        let bytes: usize = self.retained_slabs.values().map(crate::layer_prefetch::Slab::byte_len).sum();
+        (self.retained_slabs.len(), bytes, self.retained_slab_hits)
+    }
     pub fn cache_stats(&self) -> (usize, usize) {
         (self.cache_used, self.cache.len())
     }
@@ -388,8 +434,14 @@ impl Checkpoint {
             out.copy_from_slice(&cached[off..off+out.len()]);
             return Ok(());
         }
+        let off = usize::try_from(offset).map_err(|_| Error::Budget)?;
+        if let Some(layer) = self.active_layer {
+            if let Some(slab) = self.retained_slabs.get(&layer) {
+                if slab.get(name, off, out)? { return Ok(()); }
+            }
+        }
         if let Some(f)=&self.prefetch{
-            if f.get(name,usize::try_from(offset).map_err(|_|Error::Budget)?,out)?{return Ok(());}
+            if f.get(name,off,out)?{return Ok(());}
         }
         let pos = self.start + t.data_offsets[0] + offset;
         self.timed_read(pos, out)?;
@@ -412,6 +464,11 @@ impl Checkpoint {
         if let Some(cached) = self.cache.get(name) {
             out.copy_from_slice(&cached[off..end]);
             return Ok(());
+        }
+        if let Some(layer) = self.active_layer {
+            if let Some(slab) = self.retained_slabs.get(&layer) {
+                if slab.get(name, off, out)? { return Ok(()); }
+            }
         }
         if let Some(f)=&self.prefetch{if f.get(name,off,out)?{return Ok(());}}
         if self.cache_budget > 0 && total_bytes <= self.cache_max_tensor as u64 {
@@ -573,6 +630,70 @@ mod tests {
         assert_eq!(c.cache_stats(), (2048, 1));
         c.set_cache_budget(1024, 2048);
         assert_eq!(c.cache_stats(), (0, 0));
+        let _ = std::fs::remove_file(&dir);
+    }
+    #[test]
+    fn layer_slab_retention_eliminates_repeat_pass_reads_within_budget() {
+        let dir = std::env::temp_dir().join(format!("rupokar_ckpt_slab_{}.safetensors", std::process::id()));
+        let header = br#"{"blocks.0.w":{"dtype":"U8","shape":[1024],"data_offsets":[0,1024]},"blocks.1.w":{"dtype":"U8","shape":[1024],"data_offsets":[1024,2048]},"blocks.2.w":{"dtype":"U8","shape":[1024],"data_offsets":[2048,3072]}}"#;
+        let mut data = Vec::new();
+        data.extend_from_slice(&(header.len() as u64).to_le_bytes());
+        data.extend_from_slice(header);
+        let b0: Vec<u8> = (0..1024).map(|i| (i % 251) as u8).collect();
+        let b1: Vec<u8> = (0..1024).map(|i| ((i * 3 + 7) % 251) as u8).collect();
+        let b2: Vec<u8> = (0..1024).map(|i| ((i * 5 + 13) % 251) as u8).collect();
+        data.extend_from_slice(&b0);
+        data.extend_from_slice(&b1);
+        data.extend_from_slice(&b2);
+        std::fs::write(&dir, &data).unwrap();
+
+        let expected = [&b0[..], &b1[..], &b2[..]];
+        let names = ["blocks.0.w", "blocks.1.w", "blocks.2.w"];
+
+        // Case A: Partial retention (fits 2 of 3 blocks -> pass 1 & 2 read only block 2).
+        let mut c = Checkpoint::open(&dir, 4096).unwrap();
+        c.set_layer_prefetch_budget(2048).unwrap();
+        c.set_cache_budget(2048, 2048);
+        for pass in 0..3 {
+            c.reset_io_stats();
+            c.begin_layer_prefetch(3).unwrap();
+            for i in 0..3 {
+                c.activate_layer(i).unwrap();
+                let mut got = vec![0u8; 1024];
+                c.read_range(names[i], 0, &mut got).unwrap();
+                assert_eq!(&got[..], expected[i], "pass {pass} layer {i}");
+            }
+            c.end_layer_prefetch();
+            if pass == 0 {
+                assert_eq!(c.io_stats().0, 3072);
+            } else {
+                assert_eq!(c.io_stats().0, 1024, "only unretained block 2 should read on pass {pass}");
+            }
+        }
+        assert_eq!(c.retained_slab_stats(), (2, 2048, 4));
+        c.set_cache_budget(0, 0);
+        assert_eq!(c.retained_slab_stats(), (0, 0, 4));
+        assert_eq!(c.cache_stats(), (0, 0));
+
+        // Case B: Full retention (fits all 3 blocks -> pass 1 reads 0 bytes, 0 calls).
+        c.set_cache_budget(4096, 4096);
+        for pass in 0..2 {
+            c.reset_io_stats();
+            c.begin_layer_prefetch(3).unwrap();
+            for i in 0..3 {
+                c.activate_layer(i).unwrap();
+                let mut got = vec![0u8; 1024];
+                c.read_range(names[i], 0, &mut got).unwrap();
+                assert_eq!(&got[..], expected[i]);
+            }
+            c.end_layer_prefetch();
+            if pass == 0 {
+                assert_eq!(c.io_stats().0, 3072);
+            } else {
+                assert_eq!(c.io_stats(), (0, 0), "full retention must perform zero disk reads on repeat pass");
+            }
+        }
+        assert_eq!(c.retained_slab_stats(), (3, 3072, 7));
         let _ = std::fs::remove_file(&dir);
     }
 }

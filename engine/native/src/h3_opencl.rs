@@ -92,10 +92,12 @@ impl DeviceArena {
             .checked_mul(INNER)
             .ok_or(Error::Budget)?
             .max(ffn_chunk_tokens.checked_mul(FFN).ok_or(Error::Budget)?);
+        let rot_elems = tokens.min(ffn_chunk_tokens).checked_mul(FFN).ok_or(Error::Budget)?;
         let h_bytes = tokens.checked_mul(H * 4).ok_or(Error::Budget)?;
         let p_bytes = p_elems.checked_mul(4).ok_or(Error::Budget)?;
         let m_bytes = m_elems.checked_mul(4).ok_or(Error::Budget)?;
-        let a_bytes = m_elems;
+        let rot_bytes = rot_elems.checked_mul(4).ok_or(Error::Budget)?;
+        let a_bytes = rot_elems;
         let sc_bytes = tokens.checked_mul(4).ok_or(Error::Budget)?;
         let dots_elems = crate::phase_memory::dit_dot_elems(tokens)?;
         let dots_bytes = dots_elems.checked_mul(4).ok_or(Error::Budget)?;
@@ -106,7 +108,7 @@ impl DeviceArena {
         norm.ensure(h_bytes)?;
         proj.ensure(p_bytes)?;
         mid.ensure(m_bytes)?;
-        rot_tmp.ensure(m_bytes)?;
+        rot_tmp.ensure(rot_bytes)?;
         act.ensure(a_bytes)?;
         act_scale.ensure(sc_bytes)?;
         dots.ensure(dots_bytes)?;
@@ -177,15 +179,9 @@ fn run_packed(
     tokens: usize,
 ) -> Result<(), Error> {
     let l = p.layout;
-    ocl.launch_convrot_quant(
-        src_mem,
-        arena.rot_tmp.mem,
-        arena.act.mem,
-        arena.act_scale.mem,
-        src_off as u32,
-        l.cols as u32,
-        tokens as u32,
-    )?;
+    if tokens == 0 {
+        return Ok(());
+    }
     let lut = p.build_lut_box();
     let d_lut = ocl.ensure_lut(&lut)?;
     let cname = format!("{}.weight_s_channel", p.prefix());
@@ -193,64 +189,79 @@ fn run_packed(
 
     let stride = l.cols * l.bits / 8;
     let groups = l.cols / l.group;
-    let max_tile_by_dots = (arena.dots_cap_elems / tokens.max(1)).min(l.rows).max(1);
-    let max_tile_by_staging = (ocl.budget.max(stride + groups) / (stride + groups)).min(l.rows).max(1);
-    let tile = if (l.rows * (stride + groups)) <= ocl.budget {
-        l.rows.min(max_tile_by_dots)
-    } else {
-        max_tile_by_staging.min(max_tile_by_dots)
-    };
-    let tile = if ocl.dpas_available() && tokens >= 64 && l.rows.is_multiple_of(16) && tile >= 16 {
-        tile / 16 * 16
-    } else {
-        tile
-    };
-    if tile == 0 {
-        return Err(Error::Budget);
-    }
-
     let qname = format!("{}.weight", p.prefix());
     let sname = format!("{}.weight_s_rel", p.prefix());
     let q_off = c.tensor_file_offset(&qname)?;
     let s_off = c.tensor_file_offset(&sname)?;
     let checkpoint_id = c.instance_id();
 
-    for base in (0..l.rows).step_by(tile) {
-        let n = (l.rows - base).min(tile);
-        let plan = PackedPlan::new(n as u32, l.cols as u32, l.bits as u32, l.group as u32, usize::MAX / 2)?;
-        let key = PackedTileKey {
-            checkpoint_id,
-            weight_offset: q_off + (base * stride) as u64,
-            scale_offset: s_off + (base * groups) as u64,
-            rows: n as u32,
-            cols: l.cols as u32,
-            bits: l.bits as u32,
-            group: l.group as u32,
-        };
-        let (tw, ts) = ocl.ensure_packed_tile_mems(
-            c,
-            (&qname, (base * stride) as u64),
-            (&sname, (base * groups) as u64),
-            key,
-            plan,
-        )?;
-        let (st_w, st_s, st_lut) = ocl.packed_staging();
-        let w_mem = tw.mem(st_w);
-        let s_mem = ts.mem(st_s);
-        let l_mem = d_lut.mem(st_lut);
-        let ch_mem = d_ch.mem(&arena.bias_fallback);
-        ocl.launch_packed_dot_device(plan, w_mem, s_mem, arena.act.mem, l_mem, arena.dots.mem, tokens as u32)?;
-        ocl.launch_scale_dots(
-            arena.dots.mem,
-            ch_mem,
+    let max_rot_tok = (arena.act.cap / l.cols.max(1)).min(arena.ffn_chunk_tokens).max(1);
+    for tok0 in (0..tokens).step_by(max_rot_tok) {
+        let cn = (tokens - tok0).min(max_rot_tok);
+        let cur_src_off = src_off + tok0 * l.cols;
+        let cur_dst_off = dst_off + tok0 * l.rows;
+        ocl.launch_convrot_quant(
+            src_mem,
+            arena.rot_tmp.mem,
+            arena.act.mem,
             arena.act_scale.mem,
-            dst_mem,
-            dst_off as u32,
-            n as u32,
-            base as u32,
-            l.rows as u32,
-            tokens as u32,
+            cur_src_off as u32,
+            l.cols as u32,
+            cn as u32,
         )?;
+        let max_tile_by_dots = (arena.dots_cap_elems / cn.max(1)).min(l.rows).max(1);
+        let max_tile_by_staging = (ocl.budget.max(stride + groups) / (stride + groups)).min(l.rows).max(1);
+        let tile = if (l.rows * (stride + groups)) <= ocl.budget {
+            l.rows.min(max_tile_by_dots)
+        } else {
+            max_tile_by_staging.min(max_tile_by_dots)
+        };
+        let tile = if ocl.dpas_available() && cn >= 64 && l.rows.is_multiple_of(16) && tile >= 16 {
+            tile / 16 * 16
+        } else {
+            tile
+        };
+        if tile == 0 {
+            return Err(Error::Budget);
+        }
+
+        for base in (0..l.rows).step_by(tile) {
+            let n = (l.rows - base).min(tile);
+            let plan = PackedPlan::new(n as u32, l.cols as u32, l.bits as u32, l.group as u32, usize::MAX / 2)?;
+            let key = PackedTileKey {
+                checkpoint_id,
+                weight_offset: q_off + (base * stride) as u64,
+                scale_offset: s_off + (base * groups) as u64,
+                rows: n as u32,
+                cols: l.cols as u32,
+                bits: l.bits as u32,
+                group: l.group as u32,
+            };
+            let (tw, ts) = ocl.ensure_packed_tile_mems(
+                c,
+                (&qname, (base * stride) as u64),
+                (&sname, (base * groups) as u64),
+                key,
+                plan,
+            )?;
+            let (st_w, st_s, st_lut) = ocl.packed_staging();
+            let w_mem = tw.mem(st_w);
+            let s_mem = ts.mem(st_s);
+            let l_mem = d_lut.mem(st_lut);
+            let ch_mem = d_ch.mem(&arena.bias_fallback);
+            ocl.launch_packed_dot_device(plan, w_mem, s_mem, arena.act.mem, l_mem, arena.dots.mem, cn as u32)?;
+            ocl.launch_scale_dots(
+                arena.dots.mem,
+                ch_mem,
+                arena.act_scale.mem,
+                dst_mem,
+                cur_dst_off as u32,
+                n as u32,
+                base as u32,
+                l.rows as u32,
+                cn as u32,
+            )?;
+        }
     }
     Ok(())
 }
@@ -276,8 +287,12 @@ fn run_dense(
         return Err(bad());
     }
     let (dtype_code, elem_bytes) = dense_dtype_code(&info.dtype)?;
-    let dtype_code =
-        dtype_code | if prefix.starts_with("blocks.") && prefix.ends_with(".adaln_proj.linear") { 4 } else { 0 };
+    let dtype_code = dtype_code
+        | if ocl.fast_attention || (prefix.starts_with("blocks.") && prefix.ends_with(".adaln_proj.linear")) {
+            4
+        } else {
+            0
+        };
     let row_bytes = cols.checked_mul(elem_bytes).ok_or(Error::Budget)?;
     let total_bytes = rows.checked_mul(row_bytes).ok_or(Error::Budget)?;
     let w_file_off = c.tensor_file_offset(&wname)?;
@@ -488,69 +503,14 @@ fn run_svdquant(
     {
         return Err(bad());
     }
-    let sx_elems = tokens.checked_mul(groups).ok_or(Error::Budget)?;
+    let max_rot_tok = (arena.act.cap / cols.max(1)).min(arena.ffn_chunk_tokens).max(1);
+    let max_chunk = tokens.min(max_rot_tok);
+    let sx_elems = max_chunk.checked_mul(groups).ok_or(Error::Budget)?;
     if sx_elems > arena.dots_cap_elems {
         return Err(Error::Budget);
     }
 
-    let d_sm = ocl.ensure_checkpoint_bytes(c, &smname, &mut arena.bias_fallback)?;
-    let sm_mem = d_sm.mem(&arena.bias_fallback);
-    ocl.launch_svdquant_prep(
-        src_mem,
-        sm_mem,
-        arena.rot_tmp.mem,
-        arena.act.mem,
-        arena.dots.mem,
-        src_off as u32,
-        cols as u32,
-        tokens as u32,
-    )?;
-    drop(d_sm);
-
-    let w_row_bytes = cols / 2;
-    let s_row_bytes = groups * 2;
-    let row_pair = w_row_bytes + s_row_bytes;
-    let mut tile = (ocl.budget.max(row_pair) / row_pair).min(rows).max(1);
-    if ocl.dpas_available() && tokens >= 64 && rows.is_multiple_of(16) && tile >= 16 {
-        tile = tile / 16 * 16;
-    }
-    let q_file_off = c.tensor_file_offset(&qname)?;
-    let s_file_off = c.tensor_file_offset(&sname)?;
-    for base in (0..rows).step_by(tile) {
-        let n = (rows - base).min(tile);
-        let q_off = (base * w_row_bytes) as u64;
-        let s_off = (base * s_row_bytes) as u64;
-        let dq = ocl.ensure_raw_range(
-            c,
-            &qname,
-            RawTensorKeyRange { file_offset: q_file_off + q_off, tensor_offset: q_off, len: n * w_row_bytes },
-            &mut arena.fallback,
-        )?;
-        let ds = ocl.ensure_raw_range(
-            c,
-            &sname,
-            RawTensorKeyRange { file_offset: s_file_off + s_off, tensor_offset: s_off, len: n * s_row_bytes },
-            &mut arena.bias_fallback,
-        )?;
-        let q_mem = dq.mem(&arena.fallback);
-        let s_mem = ds.mem(&arena.bias_fallback);
-        ocl.launch_svdquant_w4a8(
-            q_mem,
-            s_mem,
-            arena.act.mem,
-            arena.dots.mem,
-            dst_mem,
-            dst_off as u32,
-            n as u32,
-            cols as u32,
-            tokens as u32,
-            rows as u32,
-            base as u32,
-            false,
-        )?;
-    }
-
-    if let (Some(ldi), Some(lui)) = (c.tensors().get(&ldname), c.tensors().get(&luname)) {
+    let lora_rank = if let (Some(ldi), Some(lui)) = (c.tensors().get(&ldname), c.tensors().get(&luname)) {
         if ldi.dtype != "BF16" || lui.dtype != "BF16" || ldi.shape.len() != 2 || lui.shape.len() != 2 {
             return Err(bad());
         }
@@ -558,8 +518,77 @@ fn run_svdquant(
         if ldi.shape[1] != cols || lui.shape != [rows, rank] {
             return Err(bad());
         }
-        let m_smooth = arena.rot_tmp.mem;
-        run_bf16_lora_pair(c, ocl, arena, &ldname, &luname, rank, cols, rows, m_smooth, 0, dst_mem, dst_off, tokens, 1.0)?;
+        Some(rank)
+    } else {
+        None
+    };
+
+    let w_row_bytes = cols / 2;
+    let s_row_bytes = groups * 2;
+    let row_pair = w_row_bytes + s_row_bytes;
+    let q_file_off = c.tensor_file_offset(&qname)?;
+    let s_file_off = c.tensor_file_offset(&sname)?;
+
+    for tok0 in (0..tokens).step_by(max_rot_tok) {
+        let cn = (tokens - tok0).min(max_rot_tok);
+        let cur_src_off = src_off + tok0 * cols;
+        let cur_dst_off = dst_off + tok0 * rows;
+        let d_sm = ocl.ensure_checkpoint_bytes(c, &smname, &mut arena.bias_fallback)?;
+        let sm_mem_now = d_sm.mem(&arena.bias_fallback);
+        ocl.launch_svdquant_prep(
+            src_mem,
+            sm_mem_now,
+            arena.rot_tmp.mem,
+            arena.act.mem,
+            arena.dots.mem,
+            cur_src_off as u32,
+            cols as u32,
+            cn as u32,
+        )?;
+        drop(d_sm);
+
+        let mut tile = (ocl.budget.max(row_pair) / row_pair).min(rows).max(1);
+        if ocl.dpas_available() && cn >= 64 && rows.is_multiple_of(16) && tile >= 16 {
+            tile = tile / 16 * 16;
+        }
+        for base in (0..rows).step_by(tile) {
+            let n = (rows - base).min(tile);
+            let q_off = (base * w_row_bytes) as u64;
+            let s_off = (base * s_row_bytes) as u64;
+            let dq = ocl.ensure_raw_range(
+                c,
+                &qname,
+                RawTensorKeyRange { file_offset: q_file_off + q_off, tensor_offset: q_off, len: n * w_row_bytes },
+                &mut arena.fallback,
+            )?;
+            let ds = ocl.ensure_raw_range(
+                c,
+                &sname,
+                RawTensorKeyRange { file_offset: s_file_off + s_off, tensor_offset: s_off, len: n * s_row_bytes },
+                &mut arena.bias_fallback,
+            )?;
+            let q_mem = dq.mem(&arena.fallback);
+            let s_mem = ds.mem(&arena.bias_fallback);
+            ocl.launch_svdquant_w4a8(
+                q_mem,
+                s_mem,
+                arena.act.mem,
+                arena.dots.mem,
+                dst_mem,
+                cur_dst_off as u32,
+                n as u32,
+                cols as u32,
+                cn as u32,
+                rows as u32,
+                base as u32,
+                false,
+            )?;
+        }
+
+        if let Some(rank) = lora_rank {
+            let m_smooth = arena.rot_tmp.mem;
+            run_bf16_lora_pair(c, ocl, arena, &ldname, &luname, rank, cols, rows, m_smooth, 0, dst_mem, cur_dst_off, cn, 1.0)?;
+        }
     }
     Ok(())
 }
@@ -764,6 +793,7 @@ fn run_transformer_block(
     let m_n1 = d_n1.mem(&arena.norm_slots[0]);
     ocl.launch_rmsnorm_modulate(m_hidden, m_norm, m_n1, m_mod, m_rows, 0, 0, h as u32, 0, 1, 1e-5, tokens as u32)?;
     drop(d_n1);
+    ocl.capture_tensor_samples(prefix, qkv_name, &arena.norm, 0, tokens, h)?;
 
     run_linear(
         c,
@@ -846,6 +876,7 @@ fn run_transformer_block(
     } else {
         ocl.launch_mh_attention_f64(m_proj, m_mid, tokens as u32, g.heads as u32, g.head_dim as u32, attn_scale)?;
     }
+    ocl.capture_tensor_samples(prefix, out_name, &arena.mid, 0, tokens, inner)?;
 
     run_linear(
         c,
@@ -869,6 +900,7 @@ fn run_transformer_block(
     let m_n2 = d_n2.mem(&arena.norm_slots[1]);
     ocl.launch_rmsnorm_modulate(m_hidden, m_norm, m_n2, m_mod, m_rows, 0, 0, h as u32, 3, 1, 1e-5, tokens as u32)?;
     drop(d_n2);
+    ocl.capture_tensor_samples(prefix, fc1_name, &arena.norm, 0, tokens, h)?;
 
     if let Some(bank) = moe {
         if let Some(layer) = bank.layer_for(prefix) {
@@ -917,6 +949,9 @@ fn run_transformer_block(
             )?;
         }
         ocl.launch_swiglu(m_proj, m_mid, g.ffn as u32, n_tok as u32)?;
+        if tok_off == 0 || (tok_off <= tokens / 2 && tok_off + ffn_chunk > tokens / 2) {
+            ocl.capture_tensor_samples(prefix, fc2_name, &arena.mid, 0, n_tok, g.ffn)?;
+        }
         let pc2 = if tok_off == 0 { &mut *packed_count } else { &mut dummy_packed };
         run_linear(
             c,
@@ -1395,6 +1430,9 @@ pub fn forward_with_moe_and_lora(
         }
         arena.coords.write_sync(&coords)?;
 
+        if let Some(cap) = ocl.activation_capture.as_mut() {
+            cap.cur_group = format!("vsig{:.3}_asig{:.3}", 1.0 - i.video_t, 1.0 - i.audio_t);
+        }
         let blocks_start = Instant::now();
         c.begin_layer_prefetch(i.max_blocks)?;
         for layer in 0..i.max_blocks {
@@ -1601,6 +1639,29 @@ impl VaeGpuArena {
             return Err(Error::Invalid("VAE arena accounting"));
         }
         ocl.set_arena_bytes(total);
+        Ok(())
+    }
+    fn ensure_sol_tokens(&mut self, ocl: &mut OpenCl, slot_rows: usize, chunk_rows: usize) -> Result<(), Error> {
+        let ones_empty = self.ones.cap == 0;
+        let prev_rows_cap = self.rows.cap;
+        self.hidden.ensure(slot_rows.checked_mul(VAE_HIDDEN * 4).ok_or(Error::Budget)?)?;
+        self.cos_sin.ensure(slot_rows.checked_mul(VAE_ROPE_PAIRS * 2 * 4).ok_or(Error::Budget)?)?;
+        self.norm.ensure(chunk_rows.checked_mul(VAE_HIDDEN * 4).ok_or(Error::Budget)?)?;
+        self.proj.ensure(chunk_rows.checked_mul(2 * VAE_FFN * 4).ok_or(Error::Budget)?)?;
+        self.qkv.ensure(chunk_rows.checked_mul(3 * VAE_HIDDEN * 4).ok_or(Error::Budget)?)?;
+        self.mid.ensure(chunk_rows.checked_mul(VAE_FFN * 4).ok_or(Error::Budget)?)?;
+        self.rot_tmp.ensure(chunk_rows.checked_mul(VAE_FFN * 4).ok_or(Error::Budget)?)?;
+        self.act.ensure(chunk_rows.checked_mul(VAE_FFN).ok_or(Error::Budget)?)?;
+        self.act_scale.ensure(chunk_rows.checked_mul(4).ok_or(Error::Budget)?)?;
+        self.ones.ensure(VAE_HEAD_DIM * 4)?;
+        self.rows.ensure(chunk_rows.checked_mul(4).ok_or(Error::Budget)?)?;
+        if ones_empty {
+            self.ones.write_sync(&[1.0f32; VAE_HEAD_DIM])?;
+        }
+        if self.rows.cap > prev_rows_cap {
+            self.rows.write_sync(&vec![0u32; self.rows.cap / 4])?;
+        }
+        ocl.set_arena_bytes(self.total_bytes());
         Ok(())
     }
 }
@@ -2014,9 +2075,10 @@ fn stream_sol_video_rgb_opencl(
         x_blocks.push(buf);
     }
 
+    let chunk_rows = geo.slot_rows.min(crate::phase_memory::SOL_VAE_CHUNK_ROWS);
     let res = (|| -> Result<usize, Error> {
         let mut arena = VaeGpuArena::new(ocl);
-        arena.ensure_tokens(ocl, geo.slot_rows)?;
+        arena.ensure_sol_tokens(ocl, geo.slot_rows, chunk_rows)?;
 
         let ring_rows = SolGeometry::RING.checked_mul(geo.slot_rows).ok_or(Error::Budget)?;
         let qkv_ring_bytes = ring_rows.checked_mul(3 * VAE_HIDDEN * 4).ok_or(Error::Budget)?;
@@ -2026,12 +2088,16 @@ fn stream_sol_video_rgb_opencl(
         let mut qkv_ring = ocl.new_buf();
         let mut attn_ring = ocl.new_buf();
         let mut idx_buf = ocl.new_ro_buf();
+        let mut hid_chunk = ocl.new_buf();
+        let mut cs_chunk = ocl.new_ro_buf();
         qkv_ring.ensure(qkv_ring_bytes)?;
         attn_ring.ensure(attn_ring_bytes)?;
         idx_buf.ensure(idx_bytes)?;
+        hid_chunk.ensure(chunk_rows.checked_mul(VAE_HIDDEN * 4).ok_or(Error::Budget)?)?;
+        cs_chunk.ensure(chunk_rows.checked_mul(VAE_ROPE_PAIRS * 2 * 4).ok_or(Error::Budget)?)?;
         idx_buf.write_sync(&idx_data)?;
 
-        ocl.set_arena_bytes(arena.total_bytes() + qkv_ring.cap + attn_ring.cap + idx_buf.cap);
+        ocl.set_arena_bytes(arena.total_bytes() + qkv_ring.cap + attn_ring.cap + idx_buf.cap + hid_chunk.cap + cs_chunk.cap);
 
         let (m_hid, m_norm, m_proj, m_qkv, m_mid, m_ones, m_rows, m_cs, m_dummy) = (
             arena.hidden.mem,
@@ -2044,7 +2110,8 @@ fn stream_sol_video_rgb_opencl(
             arena.cos_sin.mem,
             ocl.dummy_mem(),
         );
-        let (m_qkv_ring, m_attn_ring, m_idx) = (qkv_ring.mem, attn_ring.mem, idx_buf.mem);
+        let (m_qkv_ring, m_attn_ring, m_idx, m_hid_chunk, m_cs_chunk) =
+            (qkv_ring.mem, attn_ring.mem, idx_buf.mem, hid_chunk.mem, cs_chunk.mem);
         let scale = (VAE_HEAD_DIM as f64).sqrt().recip() as f32;
 
         for li in 0..24 {
@@ -2058,38 +2125,49 @@ fn stream_sol_video_rgb_opencl(
                 arena.cos_sin.write_sync(&sh.cos_sin_by_block[b])?;
                 let mut loaded_blk = Some(b);
 
-                let d_n1 = ocl.ensure_checkpoint_f32(c, &format!("{p}.norm1.weight"), VAE_HIDDEN, &mut arena.b_fallback)?;
-                let m_n1 = d_n1.mem(&arena.b_fallback);
-                ocl.launch_rmsnorm_modulate(
-                    m_hid,
-                    m_norm,
-                    m_n1,
-                    m_dummy,
-                    m_dummy,
-                    0,
-                    0,
-                    VAE_HIDDEN as u32,
-                    0,
-                    0,
-                    1e-5,
-                    rows as u32,
-                )?;
-                drop(d_n1);
+                for row0 in (0..rows).step_by(chunk_rows) {
+                    let cn = (rows - row0).min(chunk_rows);
+                    let d_n1 =
+                        ocl.ensure_checkpoint_f32(c, &format!("{p}.norm1.weight"), VAE_HIDDEN, &mut arena.b_fallback)?;
+                    let m_n1 = d_n1.mem(&arena.b_fallback);
+                    ocl.launch_rmsnorm_modulate(
+                        m_hid,
+                        m_norm,
+                        m_n1,
+                        m_dummy,
+                        m_dummy,
+                        (row0 * VAE_HIDDEN) as u32,
+                        0,
+                        VAE_HIDDEN as u32,
+                        0,
+                        0,
+                        1e-5,
+                        cn as u32,
+                    )?;
+                    drop(d_n1);
 
-                run_w8_linear(c, ocl, &mut arena, &format!("{p}.attn.to_qkv"), m_norm, VAE_HIDDEN, m_proj, 3 * VAE_HIDDEN, rows)?;
-                ocl.launch_video_qkv_reorder(m_proj, m_qkv, rows as u32, VAE_HEADS as u32, VAE_HEAD_DIM as u32)?;
-                ocl.launch_qk_norm_rope(
-                    m_qkv,
-                    m_ones,
-                    m_ones,
-                    m_cs,
-                    VAE_HEADS as u32,
-                    VAE_HEAD_DIM as u32,
-                    VAE_ROPE_PAIRS as u32,
-                    1e-5,
-                    rows as u32,
-                )?;
-                ocl.copy_buffer(m_qkv, 0, m_qkv_ring, s0 * 3 * VAE_HIDDEN * 4, rows * 3 * VAE_HIDDEN * 4)?;
+                    run_w8_linear(c, ocl, &mut arena, &format!("{p}.attn.to_qkv"), m_norm, VAE_HIDDEN, m_proj, 3 * VAE_HIDDEN, cn)?;
+                    ocl.launch_video_qkv_reorder(m_proj, m_qkv, cn as u32, VAE_HEADS as u32, VAE_HEAD_DIM as u32)?;
+                    ocl.copy_buffer(m_cs, row0 * VAE_ROPE_PAIRS * 2 * 4, m_cs_chunk, 0, cn * VAE_ROPE_PAIRS * 2 * 4)?;
+                    ocl.launch_qk_norm_rope(
+                        m_qkv,
+                        m_ones,
+                        m_ones,
+                        m_cs_chunk,
+                        VAE_HEADS as u32,
+                        VAE_HEAD_DIM as u32,
+                        VAE_ROPE_PAIRS as u32,
+                        1e-5,
+                        cn as u32,
+                    )?;
+                    ocl.copy_buffer(
+                        m_qkv,
+                        0,
+                        m_qkv_ring,
+                        (s0 + row0) * 3 * VAE_HIDDEN * 4,
+                        cn * 3 * VAE_HIDDEN * 4,
+                    )?;
+                }
 
                 for &(q_off, q_len, k_off, k_len) in &win_spans[parity][b] {
                     ocl.launch_mh_attention_indexed_64(
@@ -2124,45 +2202,51 @@ fn stream_sol_video_rgb_opencl(
                         arena.hidden.write_sync(&x_blocks[c_blk])?;
                         loaded_blk = Some(c_blk);
                     }
-                    ocl.copy_buffer(m_attn_ring, cs * VAE_HIDDEN * 4, m_mid, 0, c_rows * VAE_HIDDEN * 4)?;
-                    run_w8_linear(c, ocl, &mut arena, &format!("{p}.attn.to_out"), m_mid, VAE_HIDDEN, m_proj, VAE_HIDDEN, c_rows)?;
-                    let d_s1 = ocl.ensure_checkpoint_f32(c, &format!("{p}.scale1"), VAE_HIDDEN, &mut arena.b_fallback)?;
-                    let m_s1 = d_s1.mem(&arena.b_fallback);
-                    ocl.launch_gated_add(m_hid, m_proj, m_s1, m_rows, VAE_HIDDEN as u32, 0, c_rows as u32)?;
-                    drop(d_s1);
+                    for row0 in (0..c_rows).step_by(chunk_rows) {
+                        let cn = (c_rows - row0).min(chunk_rows);
+                        ocl.copy_buffer(m_hid, row0 * VAE_HIDDEN * 4, m_hid_chunk, 0, cn * VAE_HIDDEN * 4)?;
+                        ocl.copy_buffer(m_attn_ring, (cs + row0) * VAE_HIDDEN * 4, m_mid, 0, cn * VAE_HIDDEN * 4)?;
+                        run_w8_linear(c, ocl, &mut arena, &format!("{p}.attn.to_out"), m_mid, VAE_HIDDEN, m_proj, VAE_HIDDEN, cn)?;
+                        let d_s1 = ocl.ensure_checkpoint_f32(c, &format!("{p}.scale1"), VAE_HIDDEN, &mut arena.b_fallback)?;
+                        let m_s1 = d_s1.mem(&arena.b_fallback);
+                        ocl.launch_gated_add(m_hid_chunk, m_proj, m_s1, m_rows, VAE_HIDDEN as u32, 0, cn as u32)?;
+                        drop(d_s1);
 
-                    let d_n2 = ocl.ensure_checkpoint_f32(c, &format!("{p}.norm2.weight"), VAE_HIDDEN, &mut arena.b_fallback)?;
-                    let m_n2 = d_n2.mem(&arena.b_fallback);
-                    ocl.launch_rmsnorm_modulate(
-                        m_hid,
-                        m_norm,
-                        m_n2,
-                        m_dummy,
-                        m_dummy,
-                        0,
-                        0,
-                        VAE_HIDDEN as u32,
-                        0,
-                        0,
-                        1e-5,
-                        c_rows as u32,
-                    )?;
-                    drop(d_n2);
+                        let d_n2 =
+                            ocl.ensure_checkpoint_f32(c, &format!("{p}.norm2.weight"), VAE_HIDDEN, &mut arena.b_fallback)?;
+                        let m_n2 = d_n2.mem(&arena.b_fallback);
+                        ocl.launch_rmsnorm_modulate(
+                            m_hid_chunk,
+                            m_norm,
+                            m_n2,
+                            m_dummy,
+                            m_dummy,
+                            0,
+                            0,
+                            VAE_HIDDEN as u32,
+                            0,
+                            0,
+                            1e-5,
+                            cn as u32,
+                        )?;
+                        drop(d_n2);
 
-                    run_w8_linear(c, ocl, &mut arena, &format!("{p}.ff.w1"), m_norm, VAE_HIDDEN, m_proj, 2 * VAE_FFN, c_rows)?;
-                    ocl.launch_swiglu(m_proj, m_mid, VAE_FFN as u32, c_rows as u32)?;
-                    run_w8_linear(c, ocl, &mut arena, &format!("{p}.ff.w2"), m_mid, VAE_FFN, m_proj, VAE_HIDDEN, c_rows)?;
-                    let d_s2 = ocl.ensure_checkpoint_f32(c, &format!("{p}.scale2"), VAE_HIDDEN, &mut arena.b_fallback)?;
-                    let m_s2 = d_s2.mem(&arena.b_fallback);
-                    ocl.launch_gated_add(m_hid, m_proj, m_s2, m_rows, VAE_HIDDEN as u32, 0, c_rows as u32)?;
-                    drop(d_s2);
+                        run_w8_linear(c, ocl, &mut arena, &format!("{p}.ff.w1"), m_norm, VAE_HIDDEN, m_proj, 2 * VAE_FFN, cn)?;
+                        ocl.launch_swiglu(m_proj, m_mid, VAE_FFN as u32, cn as u32)?;
+                        run_w8_linear(c, ocl, &mut arena, &format!("{p}.ff.w2"), m_mid, VAE_FFN, m_proj, VAE_HIDDEN, cn)?;
+                        let d_s2 = ocl.ensure_checkpoint_f32(c, &format!("{p}.scale2"), VAE_HIDDEN, &mut arena.b_fallback)?;
+                        let m_s2 = d_s2.mem(&arena.b_fallback);
+                        ocl.launch_gated_add(m_hid_chunk, m_proj, m_s2, m_rows, VAE_HIDDEN as u32, 0, cn as u32)?;
+                        drop(d_s2);
 
+                        ocl.copy_buffer(m_hid_chunk, 0, m_hid, row0 * VAE_HIDDEN * 4, cn * VAE_HIDDEN * 4)?;
+                    }
                     ocl.read_buffer(&arena.hidden, &mut x_blocks[c_blk])?;
                 }
             }
         }
 
-        drop((qkv_ring, attn_ring, idx_buf));
+        drop((qkv_ring, attn_ring, idx_buf, hid_chunk, cs_chunk));
         ocl.set_arena_bytes(arena.total_bytes());
 
         let info = c.tensors().get("decoder.proj_out.weight").ok_or(Error::Missing)?;
@@ -2173,92 +2257,112 @@ fn stream_sol_video_rgb_opencl(
         let row_bytes = VAE_HIDDEN * elem_bytes;
         let total_bytes = VAE_PROJ * row_bytes;
         let zero_bias = [0.0f32; VAE_PROJ];
+        let plane = h * w;
         let frame_f32 = 3 * h * 16 * w * 16;
         let mut rgb = vec![0u8; frame_f32];
+        let mut projected_lt = vec![0f32; plane * VAE_PROJ];
         let mut emitted = 0usize;
 
         for b in 0..geo.nb {
             let bt = geo.block_t[b];
-            let patches = bt * h * w;
-            arena.hidden.write_sync(&x_blocks[b][..patches * VAE_HIDDEN])?;
-
-            let d_nw = ocl.ensure_checkpoint_f32(c, "decoder.norm_out.weight", VAE_HIDDEN, &mut arena.b_fallback)?;
-            let d_nb = ocl.ensure_checkpoint_f32(c, "decoder.norm_out.bias", VAE_HIDDEN, &mut arena.s_fallback)?;
-            let (m_nw, m_nb) = (d_nw.mem(&arena.b_fallback), d_nb.mem(&arena.s_fallback));
-            ocl.launch_layernorm(m_hid, m_norm, m_nw, m_nb, VAE_HIDDEN as u32, 1e-5, patches as u32)?;
-            drop((d_nw, d_nb));
-
-            let d_pb = ocl.ensure_checkpoint_f32(c, "decoder.proj_out.bias", VAE_PROJ, &mut arena.b_fallback)?;
-            if total_bytes <= ocl.budget {
-                let d_pw = ocl.ensure_checkpoint_bytes(c, "decoder.proj_out.weight", &mut arena.w_fallback)?;
-                let (m_pw, m_pb) = (d_pw.mem(&arena.w_fallback), d_pb.mem(&arena.b_fallback));
-                ocl.launch_dense_gemm(
-                    m_pw,
-                    m_norm,
-                    m_pb,
-                    m_proj,
-                    0,
-                    0,
-                    VAE_PROJ as u32,
-                    VAE_HIDDEN as u32,
-                    patches as u32,
-                    dtype_code | 4,
-                    VAE_PROJ as u32,
-                    0,
-                    1,
-                )?;
-            } else {
-                let tile_rows = (ocl.budget / row_bytes).min(VAE_PROJ).max(1);
-                let w_off = c.tensor_file_offset("decoder.proj_out.weight")?;
-                for base in (0..VAE_PROJ).step_by(tile_rows) {
-                    let n = (VAE_PROJ - base).min(tile_rows);
-                    let tensor_off = (base * row_bytes) as u64;
-                    let d_pw = ocl.ensure_raw_range(
-                        c,
-                        "decoder.proj_out.weight",
-                        RawTensorKeyRange { file_offset: w_off + tensor_off, tensor_offset: tensor_off, len: n * row_bytes },
-                        &mut arena.w_fallback,
-                    )?;
-                    let (m_pw, m_pb) = (d_pw.mem(&arena.w_fallback), d_pb.mem(&arena.b_fallback));
-                    ocl.launch_dense_gemm(
-                        m_pw,
-                        m_norm,
-                        m_pb,
-                        m_proj,
-                        0,
-                        0,
-                        n as u32,
-                        VAE_HIDDEN as u32,
-                        patches as u32,
-                        dtype_code | 4,
-                        VAE_PROJ as u32,
-                        base as u32,
-                        1,
-                    )?;
+            for lt in 0..bt {
+                let local_kept: Vec<usize> = if still {
+                    if lt == 0 {
+                        vec![SolGeometry::FRAMES_TO_TRIM]
+                    } else {
+                        Vec::new()
+                    }
+                } else {
+                    let lo = if lt == 0 { SolGeometry::FRAMES_TO_TRIM } else { 0 };
+                    (lo..4).collect()
+                };
+                if local_kept.is_empty() {
+                    continue;
                 }
-            }
-            drop(d_pb);
+                let lt_off = lt * plane * VAE_HIDDEN;
+                arena.hidden.write_sync(&x_blocks[b][lt_off..lt_off + plane * VAE_HIDDEN])?;
 
-            let mut projected = vec![0f32; patches * VAE_PROJ];
-            ocl.read_buffer(&arena.proj, &mut projected)?;
-            if projected.iter().any(|v| !v.is_finite()) {
-                return Err(video_vae::bad());
-            }
+                for row0 in (0..plane).step_by(chunk_rows) {
+                    let cn = (plane - row0).min(chunk_rows);
+                    let d_nw =
+                        ocl.ensure_checkpoint_f32(c, "decoder.norm_out.weight", VAE_HIDDEN, &mut arena.b_fallback)?;
+                    let d_nb = ocl.ensure_checkpoint_f32(c, "decoder.norm_out.bias", VAE_HIDDEN, &mut arena.s_fallback)?;
+                    let (m_nw, m_nb) = (d_nw.mem(&arena.b_fallback), d_nb.mem(&arena.s_fallback));
+                    ocl.copy_buffer(m_hid, row0 * VAE_HIDDEN * 4, m_mid, 0, cn * VAE_HIDDEN * 4)?;
+                    ocl.launch_layernorm(m_mid, m_norm, m_nw, m_nb, VAE_HIDDEN as u32, 1e-5, cn as u32)?;
+                    drop((d_nw, d_nb));
 
-            let kept: Vec<usize> = if still {
-                vec![SolGeometry::FRAMES_TO_TRIM]
-            } else {
-                (SolGeometry::FRAMES_TO_TRIM..bt * 4).collect()
-            };
-            let mut block_f32 = vec![0.0f32; kept.len() * frame_f32];
-            video_vae::unpatchify_kept(&projected, &zero_bias, [bt, h, w], &kept, &mut block_f32)?;
-            for f in block_f32.chunks_exact(frame_f32) {
-                crate::picture_vae::finalize_rgb(f, &mut rgb)?;
-                sink(&rgb)?;
-                emitted += 1;
-            }
-            if still {
-                break;
+                    let d_pb =
+                        ocl.ensure_checkpoint_f32(c, "decoder.proj_out.bias", VAE_PROJ, &mut arena.b_fallback)?;
+                    if total_bytes <= ocl.budget {
+                        let d_pw =
+                            ocl.ensure_checkpoint_bytes(c, "decoder.proj_out.weight", &mut arena.w_fallback)?;
+                        let (m_pw, m_pb) = (d_pw.mem(&arena.w_fallback), d_pb.mem(&arena.b_fallback));
+                        ocl.launch_dense_gemm(
+                            m_pw,
+                            m_norm,
+                            m_pb,
+                            m_proj,
+                            0,
+                            0,
+                            VAE_PROJ as u32,
+                            VAE_HIDDEN as u32,
+                            cn as u32,
+                            dtype_code | 4,
+                            VAE_PROJ as u32,
+                            0,
+                            1,
+                        )?;
+                    } else {
+                        let tile_rows = (ocl.budget / row_bytes).min(VAE_PROJ).max(1);
+                        let w_off = c.tensor_file_offset("decoder.proj_out.weight")?;
+                        for base in (0..VAE_PROJ).step_by(tile_rows) {
+                            let n = (VAE_PROJ - base).min(tile_rows);
+                            let tensor_off = (base * row_bytes) as u64;
+                            let d_pw = ocl.ensure_raw_range(
+                                c,
+                                "decoder.proj_out.weight",
+                                RawTensorKeyRange {
+                                    file_offset: w_off + tensor_off,
+                                    tensor_offset: tensor_off,
+                                    len: n * row_bytes,
+                                },
+                                &mut arena.w_fallback,
+                            )?;
+                            let (m_pw, m_pb) = (d_pw.mem(&arena.w_fallback), d_pb.mem(&arena.b_fallback));
+                            ocl.launch_dense_gemm(
+                                m_pw,
+                                m_norm,
+                                m_pb,
+                                m_proj,
+                                0,
+                                0,
+                                n as u32,
+                                VAE_HIDDEN as u32,
+                                cn as u32,
+                                dtype_code | 4,
+                                VAE_PROJ as u32,
+                                base as u32,
+                                1,
+                            )?;
+                        }
+                    }
+                    drop(d_pb);
+                    ocl.read_buffer(&arena.proj, &mut projected_lt[row0 * VAE_PROJ..(row0 + cn) * VAE_PROJ])?;
+                }
+                if projected_lt.iter().any(|v| !v.is_finite()) {
+                    return Err(video_vae::bad());
+                }
+                let mut lt_f32 = vec![0.0f32; local_kept.len() * frame_f32];
+                video_vae::unpatchify_kept(&projected_lt, &zero_bias, [1, h, w], &local_kept, &mut lt_f32)?;
+                for f in lt_f32.chunks_exact(frame_f32) {
+                    crate::picture_vae::finalize_rgb(f, &mut rgb)?;
+                    sink(&rgb)?;
+                    emitted += 1;
+                }
+                if still {
+                    return Ok(emitted);
+                }
             }
         }
         Ok(emitted)
@@ -2304,9 +2408,23 @@ pub fn stream_video_rgb_opencl(
 
     let zero_bias = [0.0f32; VAE_PROJ];
     let mut arena = VaeGpuArena::new(ocl);
+    let mut cached_window: Option<(std::ops::Range<usize>, Vec<f32>)> = None;
     let res = video_vae::stitch_video(
         &spec,
         |window, kept, y, x, th, tw, stage, tile_out, _| {
+            let patches = window.len() * th * tw;
+            let mut hidden = vec![0f32; (patches + 5) * VAE_HIDDEN];
+            let shape = [window.len(), th, tw];
+            if h <= 90 && w <= 120 && h > th && w > tw {
+                if cached_window.as_ref().is_none_or(|(wr, _)| *wr != window) {
+                    cached_window = Some((window.clone(), video_vae::embed_unique_window(latent, spec.source, window.clone(), &ew)?));
+                }
+                if let Some((_, ref shared)) = cached_window {
+                    video_vae::gather_tile_from_shared(shared, window.len(), h, w, y, x, th, tw, ew.registers, &mut hidden)?;
+                    let proj = run_36_blocks_and_head_opencl(c, ocl, &mut arena, &hidden, shape, VAE_PROJ)?;
+                    return video_vae::unpatchify_kept(&proj, &zero_bias, shape, kept, tile_out);
+                }
+            }
             let start = window.start.min(t - 1);
             let count = window.len().min(t - start);
             let plane = h * w;
@@ -2320,9 +2438,6 @@ pub fn stream_video_rgb_opencl(
                     }
                 }
             }
-            let shape = [window.len(), th, tw];
-            let patches = shape[0] * th * tw;
-            let mut hidden = vec![0f32; (patches + 5) * VAE_HIDDEN];
             video_vae::embed_window(staging, [count, th, tw], 0..window.len(), &ew, &mut hidden)?;
             let proj = run_36_blocks_and_head_opencl(c, ocl, &mut arena, &hidden, shape, VAE_PROJ)?;
             video_vae::unpatchify_kept(&proj, &zero_bias, shape, kept, tile_out)
@@ -3122,7 +3237,7 @@ pub fn run_ops_self_test(ocl: &mut OpenCl) -> Result<serde_json::Value, Error> {
         (q_err, dpas_diff, tot_err)
     };
 
-    // 11. Warm GPU microbenchmarks for Sprint 62 tuning targets:
+    // 11. Warm GPU microbenchmarks for tuning targets:
     //     (a) HD FA2 kernel (tokens=1896, heads=42, head_dim=128)
     //     (b) Up-proj W8A8 DP4A GEMM (rows=16384, cols=2048, tokens=581)
     let fa2_1896_h42_d128_ms = {
@@ -3294,6 +3409,90 @@ pub fn run_ops_self_test(ocl: &mut OpenCl) -> Result<serde_json::Value, Error> {
         min_ms
     };
 
+    let upscaler_kernels_max_err = {
+        let (ut, uh, uw, uc) = (2usize, 3usize, 4usize, 64usize);
+        let upix = ut * uh * uw;
+        let x_up: Vec<f32> = (0..upix * uc).map(|i| ((i * 29 % 71) as f32 - 35.0) * 0.05).collect();
+        let gw: Vec<f32> = (0..uc).map(|i| 0.7 + (i % 11) as f32 * 0.04).collect();
+        let gb: Vec<f32> = (0..uc).map(|i| ((i % 9) as f32 - 4.0) * 0.03).collect();
+        let mut b_x = ocl.new_ro_buf();
+        let mut b_p = ocl.new_buf();
+        let mut b_s = ocl.new_buf();
+        let mut b_w = ocl.new_ro_buf();
+        let mut b_b = ocl.new_ro_buf();
+        let mut b_y = ocl.new_buf();
+        b_x.ensure(x_up.len() * 4)?;
+        b_p.ensure(32 * 2 * 4)?;
+        b_s.ensure(32 * 2 * 4)?;
+        b_w.ensure(uc * 4)?;
+        b_b.ensure(uc * 4)?;
+        b_y.ensure(x_up.len() * 4)?;
+        b_x.write_sync(&x_up)?;
+        b_w.write_sync(&gw)?;
+        b_b.write_sync(&gb)?;
+        ocl.launch_groupnorm32_silu(b_x.mem, b_p.mem, b_s.mem, b_w.mem, b_b.mem, b_y.mem, upix as u32, uc as u32, upix as u32, 1, 1e-5)?;
+        let mut got_gn = vec![0.0f32; x_up.len()];
+        ocl.read_buffer(&b_y, &mut got_gn)?;
+        let mut err_up = 0.0f32;
+        let gs = uc / 32;
+        for g in 0..32 {
+            let mut sum = 0.0f64;
+            let mut sq = 0.0f64;
+            for p in 0..upix {
+                for d in 0..gs {
+                    let v = f64::from(x_up[p * uc + g * gs + d]);
+                    sum += v;
+                    sq += v * v;
+                }
+            }
+            let n = (upix * gs) as f64;
+            let mean = sum / n;
+            let inv = (sq / n - mean * mean + 1e-5).sqrt().recip();
+            for p in 0..upix {
+                for d in 0..gs {
+                    let c = g * gs + d;
+                    let nrm = ((f64::from(x_up[p * uc + c]) - mean) * inv) as f32 * gw[c] + gb[c];
+                    let silu_ref = nrm / (1.0 + (-nrm).exp());
+                    err_up = err_up.max((got_gn[p * uc + c] - silu_ref).abs());
+                }
+            }
+        }
+        // Temporal dwconv + bilinear resize parity
+        let (out_h, out_w) = (uh * 2, uw * 2);
+        let mut b_res = ocl.new_buf();
+        b_res.ensure(ut * out_h * out_w * uc * 4)?;
+        ocl.launch_bilinear_resize_3d(b_x.mem, b_res.mem, ut as u32, uh as u32, uw as u32, uc as u32, out_h as u32, out_w as u32)?;
+        let mut got_res = vec![0.0f32; ut * out_h * out_w * uc];
+        ocl.read_buffer(&b_res, &mut got_res)?;
+        for t in 0..ut {
+            for r in 0..out_h {
+                let sy = ((r as f32 + 0.5) * uh as f32 / out_h as f32 - 0.5).max(0.0);
+                let top = (sy as usize).min(uh - 1);
+                let bot = (top + 1).min(uh - 1);
+                let dy = sy - top as f32;
+                for col in 0..out_w {
+                    let sx = ((col as f32 + 0.5) * uw as f32 / out_w as f32 - 0.5).max(0.0);
+                    let left = (sx as usize).min(uw - 1);
+                    let right = (left + 1).min(uw - 1);
+                    let dx = sx - left as f32;
+                    for c in 0..uc {
+                        let at = |yy: usize, xx: usize| x_up[((t * uh + yy) * uw + xx) * uc + c];
+                        let u = at(top, left) + (at(top, right) - at(top, left)) * dx;
+                        let l = at(bot, left) + (at(bot, right) - at(bot, left)) * dx;
+                        let ref_v = u + (l - u) * dy;
+                        let got_v = got_res[((t * out_h + r) * out_w + col) * uc + c];
+                        err_up = err_up.max((got_v - ref_v).abs());
+                    }
+                }
+            }
+        }
+        drop((b_x, b_p, b_s, b_w, b_b, b_y, b_res));
+        if err_up > 1e-4 {
+            return Err(Error::Invalid("OpenCL upscaler kernel parity failure"));
+        }
+        err_up
+    };
+
     Ok(serde_json::json!({
         "all_11_kernels_passed": true,
         "rmsnorm_modulate_max_err": rms_max_err,
@@ -3322,5 +3521,6 @@ pub fn run_ops_self_test(ocl: &mut OpenCl) -> Result<serde_json::Value, Error> {
         "fa2_5635_sparse_ms": fa2_5635_sparse_ms,
         "fa2_5635_speedup": fa2_5635_dense_ms / fa2_5635_sparse_ms.max(1e-6),
         "w8_16384x2048_t581_ms": w8_16384x2048_t581_ms,
+        "upscaler_kernels_max_err": upscaler_kernels_max_err,
     }))
 }

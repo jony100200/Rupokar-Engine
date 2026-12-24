@@ -9,8 +9,11 @@ repo = "https://github.com/leejet/ggml"
 commit = "d803c238f67915fb825a9aa4df27b99356d51597"
 
 [build]
-cuda = "cmake -S . -B build-cuda -DSD_CUDA=ON && cmake --build build-cuda --config Release --target sd-cli sd-server"
-vulkan = "cmake -S . -B build-vulkan -DSD_VULKAN=ON && cmake --build build-vulkan --config Release --target sd-cli sd-server"
+# Release builds use a portable CPU baseline (AVX2, no AVX-512): an engine built with
+# GGML_NATIVE on a desktop with AVX-512 stops with 0xC000001D on CPUs without it (Zen 2).
+# CUDA arch 86 = RTX 30 laptops, 89 = RTX 40.
+cuda = 'cmake -S . -B build-cuda -DSD_CUDA=ON -DGGML_NATIVE=OFF -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON "-DCMAKE_CUDA_ARCHITECTURES=86;89" && cmake --build build-cuda --config Release --target sd-cli sd-server'
+vulkan = "cmake -S . -B build-vulkan -DSD_VULKAN=ON -DGGML_NATIVE=OFF -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON && cmake --build build-vulkan --config Release --target sd-cli sd-server"
 
 [trellis2-c]
 # Native TRELLIS.2 / Pixal3D (ggml, no Python). Built from a fresh recursive clone of the pin with patches/trellis2-c/*.patch applied in order.

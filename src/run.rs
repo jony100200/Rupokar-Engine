@@ -109,6 +109,8 @@ pub struct Plan {
     pub ram_gb: f64,
     /// Engine options the setting was measured with.
     pub engine_args: Vec<String>,
+    /// Engine environment the setting was measured with.
+    pub engine_env: BTreeMap<String, String>,
 }
 
 /// Keep the cards the user asked for, and take one out with its place among its twins.
@@ -167,7 +169,7 @@ pub fn plan_among(
     }
     wanted_cards(&mut machine.gpus, common.card.as_ref());
     let cards: Vec<Card> =
-        machine.gpus.iter().map(|gpu| Card { name: &gpu.name, free_vram_gb: gpu.free_gb() }).collect();
+        machine.gpus.iter().map(|gpu| Card { name: &gpu.name, free_vram_gb: gpu.free_gb(), margin_gb: gpu.margin_gb() }).collect();
     let (choice, notes) = choose::choose(&candidates, &cards, machine.ram_free_gb, common.budget_gb, has_engine);
     for note in &notes {
         println!("note    {note}");
@@ -204,6 +206,7 @@ pub fn plan_among(
         budget_gb,
         ram_gb: tier.ram_gb,
         engine_args: tier.engine_args,
+        engine_env: tier.engine_env,
     })
 }
 
@@ -240,6 +243,7 @@ fn bench_plan(config: &Config, args: &BenchArgs, mut machine: machine::Machine) 
         budget_gb: args.budget_gb,
         ram_gb: 0.0,
         engine_args: Vec::new(),
+        engine_env: BTreeMap::new(),
     })
 }
 
@@ -282,14 +286,15 @@ pub fn launch(binary: &Path, plan: &Plan) -> Result<Launch> {
         );
     };
     let free = plan.card.free_gb();
-    let max_vram_gb = choose::max_vram_gb(plan.budget_gb, free).map_err(|why| anyhow!(why))?;
+    let margin = plan.card.margin_gb();
+    let max_vram_gb = choose::max_vram_gb(plan.budget_gb, free, margin).map_err(|why| anyhow!(why))?;
     let only_device = choose::gpu_devices(&listing).len() == 1;
     let budget = plan.budget_gb.map_or("no budget set".to_string(), |b| format!("budget {b} GB"));
     let free = free.map_or("free VRAM unknown".to_string(), |f| format!("{f:.1} GB free"));
     println!(
         "device  {device}{}, --max-vram {max_vram_gb} ({budget}, {free} less the {} GB margin)",
         if only_device { " (the engine's only GPU)" } else { "" },
-        choose::VRAM_MARGIN_GB
+        margin
     );
     let max_ram_gb = engine_has_option(binary, "--max-ram").then(|| {
         let free_ram_gb = machine::ram_free_mb() as f64 / 1024.0;
@@ -331,6 +336,11 @@ pub fn base_command(binary: &Path, plan: &Plan, launch: &Launch) -> Command {
     }
     command.args(&plan.engine_args);
     if let Some((name, value)) = queue_env(&plan.backend, &plan.card.name) {
+        if std::env::var_os(name).is_none() {
+            command.env(name, value);
+        }
+    }
+    for (name, value) in &plan.engine_env {
         if std::env::var_os(name).is_none() {
             command.env(name, value);
         }

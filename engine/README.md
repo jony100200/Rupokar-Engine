@@ -1,6 +1,6 @@
 # Engine
 
-stable-diffusion.cpp at the commit in `pin.toml`, with the patches in `patches/` applied in order.
+stable-diffusion.cpp at the commit in `pin.toml`, with the patches in `patches/` applied in order. Release builds use the portable CPU baseline in `pin.toml` (AVX2, `GGML_NATIVE=OFF`); a native build on an AVX-512 machine stops at start on CPUs without it.
 
 ## Carried changes
 
@@ -15,6 +15,7 @@ Each was measured before and after on the same model, seed and settings.
 | 0005 mapped pages handed back | With `--mmap`, weights copied to the card from the mapped file leave the process's resident memory; they stay in the OS file cache | Krea 2 Turbo Q5, 6 GB VRAM budget: peak working set 13.0 GB (run stopped, free RAM under 3 GB) to 1.4 GB; same image |
 | 0006 mapped weights in the RAM plan | With `--mmap` the planner charges RAM only for weights that cannot be mapped, and keeps the pages of weights streamed on every step resident while RAM allows | Krea 2 Turbo Q5, 6 GB VRAM budget, 9.4 GB RAM free: 112.0 s (stock) and 145.3 s (0005 alone) to 58.5 s per image; same image |
 | 0007 `--max-ram` | A RAM budget the caller passes, like `--max-vram`; kept pages are handed back when free RAM falls under what the caller left free | Same run: free RAM fell to 2.6 GB with the engine's own budget, never under 3.3 GB with `--max-ram` |
+| 0008 Vulkan pinned host tensors | Binds pinned host buffers (graph-cut segment outputs when weights stream from RAM) directly instead of reading them as device buffers | RTX 3050 Laptop 4 GB, Vulkan, Klein 4B Q5: before, crash (0xC0000005 in `ggml_vk_add`); after, two images, 83.5 s warm. CUDA unaffected |
 
 ## Not carried from the earlier fork
 
@@ -54,7 +55,8 @@ The two outputs agree to 0.98 silhouette IoU. Without `--no-model-cache` the RTX
 
 | Patch | What it changes | Measured |
 | --- | --- | --- |
-| 0002 BTC3D tile conditioning | `--btc3d` and `--btc3d-*` flags on `trellis2-image-to-gltf`, `pixal3d-image-to-gltf` and `trellis2-texture-mesh`; off by default | Not yet. Compiles clean (MSVC syntax pass) and applies after 0001; build and race deferred (owner priority, 2026-11-17) |
+| 0002 BTC3D tile conditioning | `--btc3d` and `--btc3d-*` flags on `trellis2-image-to-gltf`, `pixal3d-image-to-gltf` and `trellis2-texture-mesh`; off by default | Not yet measured end-to-end; applies after 0001 |
+| 0003 Pixal3D NAF direct conv fallback | Direct convolution fallback when `im2col` workspace exceeds available GPU memory | Prevents OOM on lower-VRAM cards |
 
 BTC3D (Li et al., arXiv 2609.39709, no code released), as built from the paper:
 
@@ -65,7 +67,7 @@ BTC3D (Li et al., arXiv 2609.39709, no code released), as built from the paper:
 
 Designed beyond the paper (it leaves these open): 25 % tile overlap (`--btc3d-overlap`); the special tokens blend like the others; `--btc3d-schedule ramp|paper-ramp` scales alpha by lambda so tiles have no influence in the high-noise steps (the paper keeps alpha constant and only shifts the tile mix); `--btc3d-map spatial` gives each global patch token the tile features sampled at its own image position (bilinear, feathered over overlaps) instead of the paper's index-aligned tensor blend; `--btc3d-stages shape|all` also applies it to the final shape flow, which then runs cond and uncond as two batch-1 passes.
 
-Race plan: B60 Vulkan, `--no-model-cache`, seed 1, TRELLIS.2 and Pixal3D on `vrm.png`, `T.png`, the knight master and the POLICE robot example; base, `--btc3d`, and `--btc3d --btc3d-map spatial --btc3d-schedule ramp`. Scores: `rupayon picture-score` (CIEDE2000, silhouette IoU, fitted yaw), Blender flat-albedo renders at that yaw for close-up crops (CIEDE2000, SSIM of L*, gradient detail ratio), `rupayon face-score` for faces, time and per-process VRAM. It becomes the mesh job default only if it wins.
+Evaluation plan: Arc Pro B60 Vulkan, `--no-model-cache`, fixed seed across representative test assets comparing base, `--btc3d`, and `--btc3d --btc3d-map spatial --btc3d-schedule ramp` on silhouette IoU, color/albedo error, detail ratio, runtime, and per-process VRAM. Enable by default only if measured to win.
 ## Music engine (audio.cpp)
 
 audio.cpp at the `[audio-cpp]` commit in `pin.toml`, with `patches/audiocpp/` applied in order. Built with only the `ace_step` model family and `GGML_MAX_NAME=128` (ComfyUI's ACE-Step GGUF has 67-character tensor names).

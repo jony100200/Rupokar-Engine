@@ -27,6 +27,7 @@ pub mod roofline;
 mod layer_prefetch;
 pub mod h3_sampler;
 pub mod image_input;
+pub mod latent_upscaler;
 pub mod opencl;
 pub mod opencl_ops;
 pub mod ops;

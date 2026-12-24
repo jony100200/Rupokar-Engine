@@ -5,6 +5,21 @@ use crate::recipe::{Measured, Recipe};
 /// VRAM kept free on top of what a job is given: the desktop and other programs move.
 pub const VRAM_MARGIN_GB: f64 = 1.5;
 
+/// The margin on a card with no monitor attached (a laptop's NVIDIA card behind the
+/// integrated GPU): nothing else draws on it, only the driver's own context.
+pub const HEADLESS_VRAM_MARGIN_GB: f64 = 0.3;
+
+/// The margin for a card: `RUPOKAR_VRAM_MARGIN_GB` when set, else the headless margin
+/// for a card known to drive no display, else [`VRAM_MARGIN_GB`].
+pub fn vram_margin_gb(display: Option<bool>) -> f64 {
+    let set = std::env::var("RUPOKAR_VRAM_MARGIN_GB").ok().and_then(|v| v.trim().parse::<f64>().ok());
+    match (set.filter(|v| v.is_finite() && *v >= 0.0), display) {
+        (Some(margin), _) => margin,
+        (None, Some(false)) => HEADLESS_VRAM_MARGIN_GB,
+        (None, _) => VRAM_MARGIN_GB,
+    }
+}
+
 /// Never start a job with less free system RAM than this: the machine would thrash.
 pub const RAM_FLOOR_GB: f64 = 2.0;
 
@@ -15,11 +30,13 @@ pub const RAM_MARGIN_GB: f64 = 3.0;
 pub struct Card<'a> {
     pub name: &'a str,
     pub free_vram_gb: Option<f64>,
+    /// VRAM kept free on this card on top of a job.
+    pub margin_gb: f64,
 }
 
 impl Card<'_> {
     pub fn usable_vram_gb(&self) -> Option<f64> {
-        self.free_vram_gb.map(|free| free - VRAM_MARGIN_GB)
+        self.free_vram_gb.map(|free| free - self.margin_gb)
     }
 }
 
@@ -142,7 +159,7 @@ pub fn shortfall(tiers: &[&Measured], usable_vram_gb: f64, free_ram_gb: f64) -> 
     let mut parts = Vec::new();
     if vram > usable_vram_gb {
         parts.push(format!(
-            "needs {vram:.1} GB of VRAM, {:.1} GB usable after the {VRAM_MARGIN_GB} GB margin",
+            "needs {vram:.1} GB of VRAM, {:.1} GB usable after the card's margin",
             usable_vram_gb.max(0.0)
         ));
     }
@@ -163,8 +180,8 @@ pub fn shortfall(tiers: &[&Measured], usable_vram_gb: f64, free_ram_gb: f64) -> 
 /// The VRAM budget to hand the engine, in GiB: the smaller of the wanted budget
 /// and what is truly free less the margin. The engine's own free-memory
 /// reading is not trusted, so this is always given.
-pub fn max_vram_gb(budget_gb: Option<f64>, free_vram_gb: Option<f64>) -> Result<f64, String> {
-    let usable = free_vram_gb.map(|free| free - VRAM_MARGIN_GB);
+pub fn max_vram_gb(budget_gb: Option<f64>, free_vram_gb: Option<f64>, margin_gb: f64) -> Result<f64, String> {
+    let usable = free_vram_gb.map(|free| free - margin_gb);
     let value = match (budget_gb, usable) {
         (Some(budget), Some(usable)) => budget.min(usable),
         (Some(budget), None) => budget,
@@ -174,7 +191,7 @@ pub fn max_vram_gb(budget_gb: Option<f64>, free_vram_gb: Option<f64>) -> Result<
     let value = (value * 10.0).floor() / 10.0;
     if value <= 0.0 {
         let free = free_vram_gb.unwrap_or_default();
-        return Err(format!("only {free:.1} GB of VRAM is free; nothing is left after the {VRAM_MARGIN_GB} GB margin"));
+        return Err(format!("only {free:.1} GB of VRAM is free; nothing is left after the {margin_gb} GB margin"));
     }
     Ok(value)
 }
@@ -240,7 +257,7 @@ mod tests {
     }
 
     fn card(name: &str, free: f64) -> Card<'_> {
-        Card { name, free_vram_gb: Some(free) }
+        Card { name, free_vram_gb: Some(free), margin_gb: VRAM_MARGIN_GB }
     }
 
     #[test]
@@ -314,7 +331,7 @@ mod tests {
     fn unknown_free_memory_and_unmeasured_cards_are_noted() {
         let recipe = recipe_with(&["draft"], "RTX", "cuda", &[(16, 5.6, 9.2, 2.5)]);
         let candidates = [candidate("fast", &recipe)];
-        let unknown = [Card { name: RTX, free_vram_gb: None }];
+        let unknown = [Card { name: RTX, free_vram_gb: None, margin_gb: VRAM_MARGIN_GB }];
         let (choice, notes) = choose(&candidates, &unknown, 12.0, None, &|_| true);
         assert!(choice.is_none() && notes[0].contains("could not be read"));
         let (choice, notes) = choose(&candidates, &[card(ARC, 20.0)], 12.0, None, &|_| true);
@@ -333,17 +350,30 @@ mod tests {
     }
 
     #[test]
+    fn a_card_without_a_monitor_keeps_the_small_margin() {
+        if std::env::var_os("RUPOKAR_VRAM_MARGIN_GB").is_some() {
+            return; // the override decides; nothing to check here
+        }
+        assert_eq!(vram_margin_gb(Some(false)), HEADLESS_VRAM_MARGIN_GB);
+        assert_eq!(vram_margin_gb(Some(true)), VRAM_MARGIN_GB);
+        assert_eq!(vram_margin_gb(None), VRAM_MARGIN_GB);
+        // The laptop RTX 3050 4 GB: 3.79 GB free, 4 GB budget -> 3.4 GB (was 2.2 GB).
+        assert_eq!(max_vram_gb(Some(4.0), Some(3.79), HEADLESS_VRAM_MARGIN_GB), Ok(3.4));
+        assert_eq!(max_vram_gb(Some(4.0), Some(3.79), VRAM_MARGIN_GB), Ok(2.2));
+    }
+
+    #[test]
     fn the_budget_is_the_smaller_of_the_tier_and_what_is_free_less_the_margin() {
-        assert_eq!(max_vram_gb(Some(16.0), Some(14.13)), Ok(12.6));
-        assert_eq!(max_vram_gb(Some(4.0), Some(14.13)), Ok(4.0));
-        assert_eq!(max_vram_gb(Some(12.0), Some(5.0)), Ok(3.5));
-        assert_eq!(max_vram_gb(None, Some(5.0)), Ok(3.5));
-        assert_eq!(max_vram_gb(Some(8.0), None), Ok(8.0));
+        assert_eq!(max_vram_gb(Some(16.0), Some(14.13), VRAM_MARGIN_GB), Ok(12.6));
+        assert_eq!(max_vram_gb(Some(4.0), Some(14.13), VRAM_MARGIN_GB), Ok(4.0));
+        assert_eq!(max_vram_gb(Some(12.0), Some(5.0), VRAM_MARGIN_GB), Ok(3.5));
+        assert_eq!(max_vram_gb(None, Some(5.0), VRAM_MARGIN_GB), Ok(3.5));
+        assert_eq!(max_vram_gb(Some(8.0), None, VRAM_MARGIN_GB), Ok(8.0));
         assert_eq!(max_ram_gb(11.66, 1.0), 8.6);
         assert_eq!(max_ram_gb(4.0, 2.0), 2.0);
         assert_eq!(max_ram_gb(2.5, 0.0), 0.5);
-        assert!(max_vram_gb(None, None).is_err());
-        assert!(max_vram_gb(Some(8.0), Some(1.2)).unwrap_err().contains("only 1.2 GB"));
+        assert!(max_vram_gb(None, None, VRAM_MARGIN_GB).is_err());
+        assert!(max_vram_gb(Some(8.0), Some(1.2), VRAM_MARGIN_GB).unwrap_err().contains("only 1.2 GB"));
     }
 
     #[test]

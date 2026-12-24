@@ -1,0 +1,36 @@
+{
+  "last_node_id": 2,
+  "last_link_id": 1,
+  "nodes": [
+    {
+      "id": 1,
+      "type": "RupokarImageGenerate",
+      "pos": [120, 120],
+      "size": [420, 420],
+      "widgets_values": [
+        "http://127.0.0.1:1234",
+        "zimage-turbo-w4a8",
+        "txt2img",
+        "Editorial portrait photography of a young woman maker smiling warmly in a sunlit wooden workshop, brass tools softly blurred in the background, 85mm lens, shallow depth of field, natural skin texture, film grain",
+        "",
+        768,
+        768,
+        8,
+        1.0,
+        "euler",
+        42,
+        "",
+        0.8
+      ]
+    },
+    {
+      "id": 2,
+      "type": "PreviewImage",
+      "pos": [600, 120],
+      "size": [380, 380],
+      "inputs": [{"name": "images", "type": "IMAGE", "link": 1}]
+    }
+  ],
+  "links": [[1, 1, 0, 2, 0, "IMAGE"]],
+  "version": 0.4
+}

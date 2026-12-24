@@ -2,7 +2,7 @@
 
 ## 1. Install
 
-Extract the Windows x64 release to a writable folder. Install the [Windows runtime prerequisites](WINDOWS_REQUIREMENTS.md), including the Microsoft Visual C++ runtime, the relevant GPU driver/runtime, and FFmpeg on PATH for video. The package includes compiled inference engines; it does not require a compiler, Python, ComfyUI, or developer-side scripts. Do not copy old executables over a new release. Preserve your models/output separately.
+Extract the release to a writable folder. Use the executable shipped for your platform, with working GPU drivers, and install ffmpeg on PATH for video. The portable package includes configured engine binaries and adjacent libraries; system runtimes and drivers are still required. Do not copy old executables over a new release. Preserve your models/output separately.
 
 ## 2. Models
 
@@ -39,6 +39,8 @@ The example drive and folder names are placeholders; replace them with your own 
 
 Run commands from the extracted folder. On Linux use ./rupokar. Resolve missing model files, runtime or GPU errors before generating. Close unnecessary GPU-heavy applications. A configured 4 GB budget is not a promise of compatibility on every GPU.
 
+Rupokar keeps 1.5 GB of the card free for the desktop. A card with no monitor attached, such as a laptop's NVIDIA card while the integrated GPU drives the screen, keeps 0.3 GB; `doctor` shows which. Set `RUPOKAR_VRAM_MARGIN_GB` to choose the margin yourself.
+
 ## 4. First image
 
 ```powershell
@@ -51,7 +53,7 @@ Use the [image prompting guide](IMAGE_PROMPTING_GUIDE.md) for the curated image 
 .\rupokar.exe run flux2-klein-4b-q5 --budget-gb 6 -p "Change the sky to twilight; preserve the buildings and camera angle." -o edited.png -- -r "input/my photo.png"
 ```
 
-## 5. First talking video (Intel Arc OpenCL)
+## 5. First talking video (Intel Arc or NVIDIA, OpenCL)
 
 Create the optional input folder and save a short, simple scene description as input/prompt.txt. Use the native host launcher instead of calling internal engine commands.
 
@@ -59,7 +61,7 @@ Create the optional input folder and save a short, simple scene description as i
 .\rupokar.exe run minimax-h3-fl2va-int4-4step-sol24 --budget-gb 4 --teacache 0.15 --sparse-attn 5.0 -p "@input/prompt.txt" -o clip.mp4
 ```
 
-The default recipe is a short clip; long films should be built from shots. Do not assume native video is supported on NVIDIA yet. Runtime LoRA adapters must match the base checkpoint; unsupported dtypes or shapes are rejected.
+The default recipe is a short clip; long films should be built from shots. On NVIDIA the clip runs through the OpenCL engine with the measured settings for the card; a 4 GB RTX 3050 Laptop takes about 25 minutes for it. The CUDA video path is not qualified yet. Runtime LoRA adapters must match the base checkpoint; unsupported dtypes or shapes are rejected.
 
 ## 6. ComfyUI and local server
 

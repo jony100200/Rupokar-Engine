@@ -660,7 +660,7 @@ void rupokar_gated_add(
     hidden[idx] += delta[idx] * modulation[mod_idx];
 }
 
-// 8. Streamed F32/BF16/F16 dense GEMM (up to 8 tokens/thread): Grid(div_ceil(tile_rows,128)*128, div_ceil(tokens,8)), Local(128, 1)
+// 8. SLM-tiled F32/BF16/F16 dense GEMM (up to 8 tokens/thread): Grid(div_ceil(tile_rows,128)*128, div_ceil(tokens,8)), Local(128, 1)
 // dtype_code bits [0..1]: 0=F32, 1=BF16, 2=F16; bit [2]: 0=FP64 accum, 1=FP32 accum
 __kernel __attribute__((reqd_work_group_size(128, 1, 1)))
 void rupokar_dense_gemm(
@@ -678,13 +678,13 @@ void rupokar_dense_gemm(
     const uint base_row,
     const uint has_bias)
 {
+    __local float smem_src[8 * 16];
+    const uint lid = (uint)get_local_id(0);
     const uint r = (uint)get_global_id(0);
     const uint tb = (uint)get_global_id(1) * 8u;
-    if (r >= tile_rows || tb >= tokens) {
-        return;
-    }
-    const uint rem = tokens - tb;
+    const uint rem = (tb < tokens) ? (tokens - tb) : 0u;
     const uint count = (rem < 8u) ? rem : 8u;
+    const int active = (r < tile_rows && count > 0u);
     const uint kind = dtype_code & 3u;
     const uint fp32_acc = (dtype_code >> 2) & 1u;
 
@@ -695,36 +695,155 @@ void rupokar_dense_gemm(
         acc32[i] = 0.0f;
     }
 
+    __global const float* restrict w_f32 = (__global const float*)weight;
+    __global const ushort* restrict w_u16 = (__global const ushort*)weight;
     const ulong row_w_idx = (ulong)r * cols;
-    const ulong sb = (ulong)src_off + (ulong)tb * cols;
-    for (uint k = 0u; k < cols; ++k) {
-        float w = 0.0f;
-        if (kind == 0u) {
-            w = ((__global const float*)weight)[row_w_idx + k];
-        } else if (kind == 1u) {
-            uint bits = (uint)(((__global const ushort*)weight)[row_w_idx + k]);
-            w = as_float(bits << 16);
-        } else {
-            ushort hbits = ((__global const ushort*)weight)[row_w_idx + k];
-            w = rupokar_f16_to_f32(hbits);
-        }
-        if (fp32_acc != 0u) {
-            for (uint i = 0u; i < count; ++i) {
-                acc32[i] += w * src[sb + (ulong)i * cols + k];
+    const uint a_tok = lid >> 4;
+    const uint a_k = lid & 15u;
+
+#define RPK_DENSE_8_F32(W0, W1, W2, W3, W4, W5, W6, W7, OFF) \
+    do { \
+        for (uint i = 0u; i < count; ++i) { \
+            const uint sb = (i << 4) + (OFF); \
+            float cur = acc32[i]; \
+            cur = fma((W0), smem_src[sb + 0u], cur); \
+            cur = fma((W1), smem_src[sb + 1u], cur); \
+            cur = fma((W2), smem_src[sb + 2u], cur); \
+            cur = fma((W3), smem_src[sb + 3u], cur); \
+            cur = fma((W4), smem_src[sb + 4u], cur); \
+            cur = fma((W5), smem_src[sb + 5u], cur); \
+            cur = fma((W6), smem_src[sb + 6u], cur); \
+            acc32[i] = fma((W7), smem_src[sb + 7u], cur); \
+        } \
+    } while (0)
+
+#define RPK_DENSE_8_F64(W0, W1, W2, W3, W4, W5, W6, W7, OFF) \
+    do { \
+        const rpk_f64 d0 = (rpk_f64)(W0), d1 = (rpk_f64)(W1), d2 = (rpk_f64)(W2), d3 = (rpk_f64)(W3); \
+        const rpk_f64 d4 = (rpk_f64)(W4), d5 = (rpk_f64)(W5), d6 = (rpk_f64)(W6), d7 = (rpk_f64)(W7); \
+        for (uint i = 0u; i < count; ++i) { \
+            const uint sb = (i << 4) + (OFF); \
+            rpk_f64 cur = acc64[i]; \
+            cur += d0 * (rpk_f64)smem_src[sb + 0u]; \
+            cur += d1 * (rpk_f64)smem_src[sb + 1u]; \
+            cur += d2 * (rpk_f64)smem_src[sb + 2u]; \
+            cur += d3 * (rpk_f64)smem_src[sb + 3u]; \
+            cur += d4 * (rpk_f64)smem_src[sb + 4u]; \
+            cur += d5 * (rpk_f64)smem_src[sb + 5u]; \
+            cur += d6 * (rpk_f64)smem_src[sb + 6u]; \
+            cur += d7 * (rpk_f64)smem_src[sb + 7u]; \
+            acc64[i] = cur; \
+        } \
+    } while (0)
+
+    for (uint k = 0u; k < cols; k += 16u) {
+        smem_src[lid] = (a_tok < count && (k + a_k) < cols)
+            ? src[(ulong)src_off + (ulong)(tb + a_tok) * cols + k + a_k]
+            : 0.0f;
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        if (active) {
+            const uint lim = (cols - k < 16u) ? (cols - k) : 16u;
+            if (lim == 16u) {
+                if (kind == 1u) {
+                    const ushort8 v0 = vload8(0, w_u16 + row_w_idx + k);
+                    const ushort8 v1 = vload8(1, w_u16 + row_w_idx + k);
+                    const float w0 = as_float(((uint)v0.s0) << 16);
+                    const float w1 = as_float(((uint)v0.s1) << 16);
+                    const float w2 = as_float(((uint)v0.s2) << 16);
+                    const float w3 = as_float(((uint)v0.s3) << 16);
+                    const float w4 = as_float(((uint)v0.s4) << 16);
+                    const float w5 = as_float(((uint)v0.s5) << 16);
+                    const float w6 = as_float(((uint)v0.s6) << 16);
+                    const float w7 = as_float(((uint)v0.s7) << 16);
+                    const float u0 = as_float(((uint)v1.s0) << 16);
+                    const float u1 = as_float(((uint)v1.s1) << 16);
+                    const float u2 = as_float(((uint)v1.s2) << 16);
+                    const float u3 = as_float(((uint)v1.s3) << 16);
+                    const float u4 = as_float(((uint)v1.s4) << 16);
+                    const float u5 = as_float(((uint)v1.s5) << 16);
+                    const float u6 = as_float(((uint)v1.s6) << 16);
+                    const float u7 = as_float(((uint)v1.s7) << 16);
+                    if (fp32_acc != 0u) {
+                        RPK_DENSE_8_F32(w0, w1, w2, w3, w4, w5, w6, w7, 0u);
+                        RPK_DENSE_8_F32(u0, u1, u2, u3, u4, u5, u6, u7, 8u);
+                    } else {
+                        RPK_DENSE_8_F64(w0, w1, w2, w3, w4, w5, w6, w7, 0u);
+                        RPK_DENSE_8_F64(u0, u1, u2, u3, u4, u5, u6, u7, 8u);
+                    }
+                } else if (kind == 0u) {
+                    const float8 v0 = vload8(0, w_f32 + row_w_idx + k);
+                    const float8 v1 = vload8(1, w_f32 + row_w_idx + k);
+                    if (fp32_acc != 0u) {
+                        RPK_DENSE_8_F32(v0.s0, v0.s1, v0.s2, v0.s3, v0.s4, v0.s5, v0.s6, v0.s7, 0u);
+                        RPK_DENSE_8_F32(v1.s0, v1.s1, v1.s2, v1.s3, v1.s4, v1.s5, v1.s6, v1.s7, 8u);
+                    } else {
+                        RPK_DENSE_8_F64(v0.s0, v0.s1, v0.s2, v0.s3, v0.s4, v0.s5, v0.s6, v0.s7, 0u);
+                        RPK_DENSE_8_F64(v1.s0, v1.s1, v1.s2, v1.s3, v1.s4, v1.s5, v1.s6, v1.s7, 8u);
+                    }
+                } else {
+                    const ushort8 v0 = vload8(0, w_u16 + row_w_idx + k);
+                    const ushort8 v1 = vload8(1, w_u16 + row_w_idx + k);
+                    const float w0 = rupokar_f16_to_f32(v0.s0);
+                    const float w1 = rupokar_f16_to_f32(v0.s1);
+                    const float w2 = rupokar_f16_to_f32(v0.s2);
+                    const float w3 = rupokar_f16_to_f32(v0.s3);
+                    const float w4 = rupokar_f16_to_f32(v0.s4);
+                    const float w5 = rupokar_f16_to_f32(v0.s5);
+                    const float w6 = rupokar_f16_to_f32(v0.s6);
+                    const float w7 = rupokar_f16_to_f32(v0.s7);
+                    const float u0 = rupokar_f16_to_f32(v1.s0);
+                    const float u1 = rupokar_f16_to_f32(v1.s1);
+                    const float u2 = rupokar_f16_to_f32(v1.s2);
+                    const float u3 = rupokar_f16_to_f32(v1.s3);
+                    const float u4 = rupokar_f16_to_f32(v1.s4);
+                    const float u5 = rupokar_f16_to_f32(v1.s5);
+                    const float u6 = rupokar_f16_to_f32(v1.s6);
+                    const float u7 = rupokar_f16_to_f32(v1.s7);
+                    if (fp32_acc != 0u) {
+                        RPK_DENSE_8_F32(w0, w1, w2, w3, w4, w5, w6, w7, 0u);
+                        RPK_DENSE_8_F32(u0, u1, u2, u3, u4, u5, u6, u7, 8u);
+                    } else {
+                        RPK_DENSE_8_F64(w0, w1, w2, w3, w4, w5, w6, w7, 0u);
+                        RPK_DENSE_8_F64(u0, u1, u2, u3, u4, u5, u6, u7, 8u);
+                    }
+                }
+            } else {
+                for (uint s = 0u; s < lim; ++s) {
+                    float w = 0.0f;
+                    if (kind == 1u) {
+                        w = as_float(((uint)w_u16[row_w_idx + k + s]) << 16);
+                    } else if (kind == 0u) {
+                        w = w_f32[row_w_idx + k + s];
+                    } else {
+                        w = rupokar_f16_to_f32(w_u16[row_w_idx + k + s]);
+                    }
+                    if (fp32_acc != 0u) {
+                        for (uint i = 0u; i < count; ++i) {
+                            acc32[i] = fma(w, smem_src[(i << 4) + s], acc32[i]);
+                        }
+                    } else {
+                        const rpk_f64 wd = (rpk_f64)w;
+                        for (uint i = 0u; i < count; ++i) {
+                            acc64[i] += wd * (rpk_f64)smem_src[(i << 4) + s];
+                        }
+                    }
+                }
             }
-        } else {
-            const rpk_f64 wd = (rpk_f64)w;
-            for (uint i = 0u; i < count; ++i) {
-                acc64[i] += wd * (rpk_f64)src[sb + (ulong)i * cols + k];
-            }
         }
+        barrier(CLK_LOCAL_MEM_FENCE);
     }
 
-    const uint gr = base_row + r;
-    const float b = (has_bias != 0u) ? bias[gr] : 0.0f;
-    for (uint i = 0u; i < count; ++i) {
-        float val = (fp32_acc != 0u) ? acc32[i] : (float)acc64[i];
-        dst[(ulong)dst_off + (ulong)(tb + i) * total_rows + gr] = val + b;
+#undef RPK_DENSE_8_F32
+#undef RPK_DENSE_8_F64
+
+    if (active) {
+        const uint gr = base_row + r;
+        const float b = (has_bias != 0u) ? bias[gr] : 0.0f;
+        for (uint i = 0u; i < count; ++i) {
+            float val = (fp32_acc != 0u) ? acc32[i] : (float)acc64[i];
+            dst[(ulong)dst_off + (ulong)(tb + i) * total_rows + gr] = val + b;
+        }
     }
 }
 
@@ -1602,6 +1721,261 @@ void rupokar_bf16_gemm_lowrank(
         barrier(CLK_LOCAL_MEM_FENCE);
     }
 }
+
+// 20. Whole-clip GroupNorm (32 groups) partials pass: Grid(32 * 256, n_chunks), Local(256, 1)
+__kernel __attribute__((reqd_work_group_size(256, 1, 1)))
+void rupokar_groupnorm32_partials(
+    __global const float* restrict src,
+    __global float* restrict partials,
+    const uint pixels,
+    const uint channels,
+    const uint chunk_pix)
+{
+    __local rpk_f64 ssum[256];
+    __local rpk_f64 ssq[256];
+    const uint g = (uint)get_group_id(0);
+    const uint ch = (uint)get_group_id(1);
+    const uint lid = (uint)get_local_id(0);
+    const uint group_size = channels >> 5;
+    const uint c0 = g * group_size;
+    const uint p0 = ch * chunk_pix;
+    const uint p1 = min(p0 + chunk_pix, pixels);
+    const uint n = (p1 > p0) ? ((p1 - p0) * group_size) : 0u;
+
+    rpk_f64 a = (rpk_f64)0.0;
+    rpk_f64 b = (rpk_f64)0.0;
+    for (uint idx = lid; idx < n; idx += 256u) {
+        const uint p = p0 + idx / group_size;
+        const uint d = c0 + idx % group_size;
+        const rpk_f64 v = (rpk_f64)src[(ulong)p * channels + d];
+        a += v;
+        b += v * v;
+    }
+    ssum[lid] = a;
+    ssq[lid] = b;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (lid < s) {
+            ssum[lid] += ssum[lid + s];
+            ssq[lid] += ssq[lid + s];
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    if (lid == 0u) {
+        const ulong base = ((ulong)ch * 32ul + g) * 2ul;
+        partials[base] = (float)ssum[0];
+        partials[base + 1ul] = (float)ssq[0];
+    }
+}
+
+// 21. GroupNorm32 stats reduction: Grid(32 * 256), Local(256) -> stats[0..32]=mean, stats[32..64]=inv_std
+__kernel __attribute__((reqd_work_group_size(256, 1, 1)))
+void rupokar_groupnorm32_stats(
+    __global const float* restrict partials,
+    __global float* restrict stats,
+    const uint pixels,
+    const uint channels,
+    const uint n_chunks,
+    const float eps)
+{
+    __local rpk_f64 ssum[256];
+    __local rpk_f64 ssq[256];
+    const uint g = (uint)get_group_id(0);
+    const uint lid = (uint)get_local_id(0);
+    rpk_f64 a = (rpk_f64)0.0;
+    rpk_f64 b = (rpk_f64)0.0;
+    for (uint ch = lid; ch < n_chunks; ch += 256u) {
+        const ulong base = ((ulong)ch * 32ul + g) * 2ul;
+        a += (rpk_f64)partials[base];
+        b += (rpk_f64)partials[base + 1ul];
+    }
+    ssum[lid] = a;
+    ssq[lid] = b;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (lid < s) {
+            ssum[lid] += ssum[lid + s];
+            ssq[lid] += ssq[lid + s];
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    if (lid == 0u) {
+        const rpk_f64 count = (rpk_f64)pixels * (rpk_f64)(channels >> 5);
+        const rpk_f64 mean = ssum[0] / count;
+        const rpk_f64 var = fmax((rpk_f64)0.0, ssq[0] / count - mean * mean);
+        stats[g] = (float)mean;
+        stats[32u + g] = (float)((rpk_f64)1.0 / sqrt(var + (rpk_f64)eps));
+    }
+}
+
+// 22. GroupNorm32 + affine + SiLU: Grid(div_ceil(pixels * channels, 256)*256), Local(256)
+__kernel __attribute__((reqd_work_group_size(256, 1, 1)))
+void rupokar_groupnorm32_silu(
+    __global const float* restrict src,
+    __global const float* restrict stats,
+    __global const float* restrict weight,
+    __global const float* restrict bias,
+    __global float* restrict dst,
+    const uint pixels,
+    const uint channels)
+{
+    const ulong i = (ulong)get_global_id(0);
+    const ulong total = (ulong)pixels * channels;
+    if (i >= total) {
+        return;
+    }
+    const uint c = (uint)(i % channels);
+    const uint g = c / (channels >> 5);
+    const float norm = (src[i] - stats[g]) * stats[32u + g] * weight[c] + bias[c];
+    dst[i] = norm / (1.0f + exp(-norm));
+}
+
+// 23. Zero-padded 3x3x3 Conv3D im2col matching PyTorch [C_out, C_in, 3, 3, 3] memory layout
+//     Grid(div_ceil(tile_pix * C_in, 256) * 256), Local(256)
+__kernel __attribute__((reqd_work_group_size(256, 1, 1)))
+void rupokar_im2col_3d(
+    __global const float* restrict src,
+    __global float* restrict dst,
+    const uint T,
+    const uint H,
+    const uint W,
+    const uint C_in,
+    const uint pix_start,
+    const uint tile_pix)
+{
+    const ulong gid = (ulong)get_global_id(0);
+    if (gid >= (ulong)tile_pix * C_in) {
+        return;
+    }
+    const uint lp = (uint)(gid / C_in);
+    const uint ci = (uint)(gid - (ulong)lp * C_in);
+    const uint gp = pix_start + lp;
+    const uint hw = H * W;
+    const int ot = (int)(gp / hw);
+    const uint rem = gp - (uint)ot * hw;
+    const int oy = (int)(rem / W);
+    const int ox = (int)(rem - (uint)oy * W);
+    const ulong out_base = ((ulong)lp * C_in + ci) * 27ul;
+
+    uint tap = 0u;
+    for (int kt = 0; kt < 3; ++kt) {
+        const int st = ot + kt - 1;
+        const int tok = (st >= 0 && st < (int)T);
+        for (int ky = 0; ky < 3; ++ky) {
+            const int sy = oy + ky - 1;
+            const int yok = (tok && sy >= 0 && sy < (int)H);
+            for (int kx = 0; kx < 3; ++kx) {
+                const int sx = ox + kx - 1;
+                float val = 0.0f;
+                if (yok && sx >= 0 && sx < (int)W) {
+                    const ulong sp = ((ulong)st * H + (ulong)sy) * W + (ulong)sx;
+                    val = src[sp * C_in + ci];
+                }
+                dst[out_base + tap] = val;
+                ++tap;
+            }
+        }
+    }
+}
+
+// 24. Bias add + optional residual add: Grid(div_ceil(total, 256) * 256), Local(256)
+__kernel __attribute__((reqd_work_group_size(256, 1, 1)))
+void rupokar_bias_add_res(
+    __global float* restrict dst,
+    __global const float* restrict bias,
+    __global const float* restrict residual,
+    const uint total,
+    const uint cols,
+    const uint has_res)
+{
+    const uint gid = (uint)get_global_id(0);
+    if (gid >= total) {
+        return;
+    }
+    const uint c = gid % cols;
+    float v = dst[gid] + bias[c];
+    if (has_res != 0u) {
+        v += residual[gid];
+    }
+    dst[gid] = v;
+}
+
+// 25. Depthwise temporal Conv1D along T (kernel centered, zero-padded):
+//     Grid(div_ceil(T * plane * C, 256) * 256), Local(256)
+__kernel __attribute__((reqd_work_group_size(256, 1, 1)))
+void rupokar_temporal_dwconv(
+    __global const float* restrict src,
+    __global const float* restrict weight,
+    __global const float* restrict bias,
+    __global float* restrict dst,
+    const uint plane,
+    const uint channels,
+    const uint frames,
+    const uint kernel_t)
+{
+    const ulong gid = (ulong)get_global_id(0);
+    const ulong total = (ulong)frames * plane * channels;
+    if (gid >= total) {
+        return;
+    }
+    const uint c = (uint)(gid % channels);
+    const ulong frame_vals = (ulong)plane * channels;
+    const int t = (int)(gid / frame_vals);
+    const ulong in_frame = gid - (ulong)t * frame_vals;
+    const int half_k = (int)(kernel_t >> 1);
+    float sum = bias[c];
+    for (uint tap = 0u; tap < kernel_t; ++tap) {
+        const int st = t + (int)tap - half_k;
+        if (st >= 0 && st < (int)frames) {
+            sum = fma(weight[(ulong)c * kernel_t + tap], src[(ulong)st * frame_vals + in_frame], sum);
+        }
+    }
+    dst[gid] = sum;
+}
+
+// 26. Spatial bilinear resize (align_corners=False) of [T, H, W, C] -> [T, H_out, W_out, C]
+//     Grid(div_ceil(T * H_out * W_out * C, 256) * 256), Local(256)
+__kernel __attribute__((reqd_work_group_size(256, 1, 1)))
+void rupokar_bilinear_resize_3d(
+    __global const float* restrict src,
+    __global float* restrict dst,
+    const uint T,
+    const uint H,
+    const uint W,
+    const uint C,
+    const uint out_H,
+    const uint out_W)
+{
+    const ulong gid = (ulong)get_global_id(0);
+    const ulong total = (ulong)T * out_H * out_W * C;
+    if (gid >= total) {
+        return;
+    }
+    const uint c = (uint)(gid % C);
+    const ulong pix = gid / C;
+    const uint col = (uint)(pix % out_W);
+    const ulong tr = pix / out_W;
+    const uint row = (uint)(tr % out_H);
+    const uint t = (uint)(tr / out_H);
+
+    const float sy = fmax(((float)row + 0.5f) * (float)H / (float)out_H - 0.5f, 0.0f);
+    const float sx = fmax(((float)col + 0.5f) * (float)W / (float)out_W - 0.5f, 0.0f);
+    const uint top = min((uint)sy, H - 1u);
+    const uint bottom = min(top + 1u, H - 1u);
+    const uint left = min((uint)sx, W - 1u);
+    const uint right = min(left + 1u, W - 1u);
+    const float dy = sy - (float)top;
+    const float dx = sx - (float)left;
+
+    __global const float* plane = src + (ulong)t * H * W * C + c;
+    const float u0 = plane[((ulong)top * W + left) * C];
+    const float u1 = plane[((ulong)top * W + right) * C];
+    const float l0 = plane[((ulong)bottom * W + left) * C];
+    const float l1 = plane[((ulong)bottom * W + right) * C];
+    const float upper = u0 + (u1 - u0) * dx;
+    const float lower = l0 + (l1 - l0) * dx;
+    dst[gid] = upper + (lower - upper) * dy;
+}
 "#
 }
 
@@ -1632,6 +2006,13 @@ mod tests {
             "rupokar_bf16_gemm_lowrank",
             "rupokar_k_block_mean",
             "rupokar_mh_attention_sparse",
+            "rupokar_groupnorm32_partials",
+            "rupokar_groupnorm32_stats",
+            "rupokar_groupnorm32_silu",
+            "rupokar_im2col_3d",
+            "rupokar_bias_add_res",
+            "rupokar_temporal_dwconv",
+            "rupokar_bilinear_resize_3d",
         ] {
             assert!(code.contains(name), "missing OpenCL ops kernel {name}");
         }

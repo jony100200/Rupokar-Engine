@@ -10,7 +10,7 @@ use crate::{
 };
 use std::{
     cell::Cell,
-    collections::{HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     ffi::{c_char, c_void, CStr, CString},
     fmt::Write as _,
     marker::PhantomData,
@@ -1319,6 +1319,13 @@ struct OpsKernels {
     bf16_gemm_lowrank: ClKernelWrap,
     k_block_mean: ClKernelWrap,
     mh_attention_sparse: ClKernelWrap,
+    groupnorm32_partials: ClKernelWrap,
+    groupnorm32_stats: ClKernelWrap,
+    groupnorm32_silu: ClKernelWrap,
+    im2col_3d: ClKernelWrap,
+    bias_add_res: ClKernelWrap,
+    temporal_dwconv: ClKernelWrap,
+    bilinear_resize_3d: ClKernelWrap,
 }
 
 impl OpsKernels {
@@ -1344,6 +1351,13 @@ impl OpsKernels {
             bf16_gemm_lowrank: create_kernel(rt, &prog, "rupokar_bf16_gemm_lowrank")?,
             k_block_mean: create_kernel(rt, &prog, "rupokar_k_block_mean")?,
             mh_attention_sparse: create_kernel(rt, &prog, "rupokar_mh_attention_sparse")?,
+            groupnorm32_partials: create_kernel(rt, &prog, "rupokar_groupnorm32_partials")?,
+            groupnorm32_stats: create_kernel(rt, &prog, "rupokar_groupnorm32_stats")?,
+            groupnorm32_silu: create_kernel(rt, &prog, "rupokar_groupnorm32_silu")?,
+            im2col_3d: create_kernel(rt, &prog, "rupokar_im2col_3d")?,
+            bias_add_res: create_kernel(rt, &prog, "rupokar_bias_add_res")?,
+            temporal_dwconv: create_kernel(rt, &prog, "rupokar_temporal_dwconv")?,
+            bilinear_resize_3d: create_kernel(rt, &prog, "rupokar_bilinear_resize_3d")?,
         })
     }
 }
@@ -1352,6 +1366,68 @@ enum ClArg {
     Mem(ClMem),
     U32(u32),
     F32(f32),
+}
+
+const MAX_CAPTURE_SAMPLES_PER_STEP: usize = 8;
+
+/// Opt-in linear input activation capture (`ojon.linear_activation_trace.v1`)
+/// for FITQ activation calibration. Adds zero work when detached (`None`).
+pub struct ActivationCapture {
+    pub source_sha256: String,
+    pub provenance: String,
+    pub cur_group: String,
+    watched_prefixes: [&'static str; 5],
+    all_blocks: bool,
+    max_samples_per_step: usize,
+    layers: BTreeMap<String, Vec<(String, Vec<f32>)>>,
+}
+
+impl ActivationCapture {
+    pub fn new(source_sha256: String, provenance: String) -> Self {
+        let all_blocks = std::env::var("RUPOKAR_CAPTURE_ALL_BLOCKS").ok().as_deref() == Some("1");
+        let max_samples_per_step = std::env::var("RUPOKAR_CAPTURE_SAMPLES_PER_STEP")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .map_or(MAX_CAPTURE_SAMPLES_PER_STEP, |n| n.clamp(1, 32));
+        Self {
+            source_sha256,
+            provenance,
+            cur_group: "step0".into(),
+            watched_prefixes: ["blocks.0", "blocks.12", "blocks.24", "blocks.36", "blocks.49"],
+            all_blocks,
+            max_samples_per_step,
+            layers: BTreeMap::new(),
+        }
+    }
+    pub fn wants_prefix(&self, prefix: &str) -> bool {
+        if self.all_blocks {
+            prefix.starts_with("blocks.")
+        } else {
+            self.watched_prefixes.contains(&prefix)
+        }
+    }
+    pub fn sample_count(&self) -> usize {
+        self.layers.values().map(Vec::len).sum()
+    }
+    pub fn layer_count(&self) -> usize {
+        self.layers.len()
+    }
+    pub fn to_json_value(&self) -> serde_json::Value {
+        let mut layers_obj = serde_json::Map::new();
+        for (layer, items) in &self.layers {
+            let samples: Vec<serde_json::Value> = items
+                .iter()
+                .map(|(grp, vals)| serde_json::json!({ "group": grp, "input": vals }))
+                .collect();
+            layers_obj.insert(layer.clone(), serde_json::json!({ "samples": samples }));
+        }
+        serde_json::json!({
+            "schema": "ojon.linear_activation_trace.v1",
+            "source_sha256": self.source_sha256,
+            "provenance": self.provenance,
+            "layers": layers_obj,
+        })
+    }
 }
 
 pub struct OpenCl {
@@ -1392,6 +1468,7 @@ pub struct OpenCl {
     pub vram_cache_hits: usize,
     pub host_cache_hits: usize,
     pub cache_misses: usize,
+    pub activation_capture: Option<ActivationCapture>,
     /// Host copies of weights whose non-blocking upload may still be queued; reclaimed per-event without `clFinish`.
     inflight_uploads: VecDeque<(ClEventWrap, Vec<u8>)>,
     inflight_upload_bytes: usize,
@@ -1522,6 +1599,7 @@ impl OpenCl {
             vram_cache_hits: 0,
             host_cache_hits: 0,
             cache_misses: 0,
+            activation_capture: None,
             inflight_uploads: VecDeque::new(),
             inflight_upload_bytes: 0,
             inflight_upload_cap: std::env::var("RUPOKAR_OCL_UPLOAD_INFLIGHT_MIB")
@@ -1602,6 +1680,41 @@ impl OpenCl {
     pub(crate) fn read_buffer<T>(&self, buf: &ClBuffer, out: &mut [T]) -> Result<(), Error> {
         self.finish()?;
         buf.read_sync(out)
+    }
+    pub(crate) fn capture_tensor_samples(
+        &mut self,
+        prefix: &str,
+        proj: &str,
+        buf: &ClBuffer,
+        base_tok: usize,
+        tokens: usize,
+        cols: usize,
+    ) -> Result<(), Error> {
+        if !self.activation_capture.as_ref().is_some_and(|c| c.wants_prefix(prefix)) || tokens == 0 || cols == 0 {
+            return Ok(());
+        }
+        let max_per_step = self.activation_capture.as_ref().map_or(MAX_CAPTURE_SAMPLES_PER_STEP, |c| c.max_samples_per_step);
+        let n_take = tokens.min(max_per_step);
+        let mut collected = Vec::with_capacity(n_take);
+        self.finish()?;
+        for s in 0..n_take {
+            let t = if n_take == 1 { 0 } else { s * (tokens - 1) / (n_take - 1) };
+            let off_bytes = (base_tok + t) * cols * 4;
+            let mut row = vec![0.0f32; cols];
+            buf.read_sync_at(off_bytes, &mut row)?;
+            collected.push(row);
+        }
+        if let Some(cap) = self.activation_capture.as_mut() {
+            let key = format!("{prefix}.{proj}.weight");
+            let grp = cap.cur_group.clone();
+            let entry = cap.layers.entry(key).or_default();
+            for row in collected {
+                if entry.len() < 128 {
+                    entry.push((grp.clone(), row));
+                }
+            }
+        }
+        Ok(())
     }
     pub fn vram_cached_bytes(&self) -> usize {
         self.vram_cache_used
@@ -2909,6 +3022,183 @@ impl OpenCl {
             ],
         )
     }
+
+    pub(crate) fn launch_groupnorm32_silu(
+        &mut self,
+        src: ClMem,
+        partials: ClMem,
+        stats: ClMem,
+        weight: ClMem,
+        bias: ClMem,
+        dst: ClMem,
+        pixels: u32,
+        channels: u32,
+        chunk_pix: u32,
+        n_chunks: u32,
+        eps: f32,
+    ) -> Result<(), Error> {
+        let kp = self.ops.groupnorm32_partials.raw;
+        self.enqueue_ops(
+            kp,
+            &[32 * 256, n_chunks as usize],
+            &[256, 1],
+            &[
+                ClArg::Mem(src),
+                ClArg::Mem(partials),
+                ClArg::U32(pixels),
+                ClArg::U32(channels),
+                ClArg::U32(chunk_pix),
+            ],
+        )?;
+        let ks = self.ops.groupnorm32_stats.raw;
+        self.enqueue_ops(
+            ks,
+            &[32 * 256],
+            &[256],
+            &[
+                ClArg::Mem(partials),
+                ClArg::Mem(stats),
+                ClArg::U32(pixels),
+                ClArg::U32(channels),
+                ClArg::U32(n_chunks),
+                ClArg::F32(eps),
+            ],
+        )?;
+        let ka = self.ops.groupnorm32_silu.raw;
+        let total = (pixels as usize) * (channels as usize);
+        self.enqueue_ops(
+            ka,
+            &[total.div_ceil(256) * 256],
+            &[256],
+            &[
+                ClArg::Mem(src),
+                ClArg::Mem(stats),
+                ClArg::Mem(weight),
+                ClArg::Mem(bias),
+                ClArg::Mem(dst),
+                ClArg::U32(pixels),
+                ClArg::U32(channels),
+            ],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn launch_im2col_3d(
+        &mut self,
+        src: ClMem,
+        dst: ClMem,
+        t: u32,
+        h: u32,
+        w: u32,
+        c_in: u32,
+        pix_start: u32,
+        tile_pix: u32,
+    ) -> Result<(), Error> {
+        let k = self.ops.im2col_3d.raw;
+        let total = (tile_pix as usize) * (c_in as usize);
+        self.enqueue_ops(
+            k,
+            &[total.div_ceil(256) * 256],
+            &[256],
+            &[
+                ClArg::Mem(src),
+                ClArg::Mem(dst),
+                ClArg::U32(t),
+                ClArg::U32(h),
+                ClArg::U32(w),
+                ClArg::U32(c_in),
+                ClArg::U32(pix_start),
+                ClArg::U32(tile_pix),
+            ],
+        )
+    }
+
+    pub(crate) fn launch_bias_add_res(
+        &mut self,
+        dst: ClMem,
+        bias: ClMem,
+        residual: ClMem,
+        total: u32,
+        cols: u32,
+        has_res: bool,
+    ) -> Result<(), Error> {
+        let k = self.ops.bias_add_res.raw;
+        self.enqueue_ops(
+            k,
+            &[(total as usize).div_ceil(256) * 256],
+            &[256],
+            &[
+                ClArg::Mem(dst),
+                ClArg::Mem(bias),
+                ClArg::Mem(residual),
+                ClArg::U32(total),
+                ClArg::U32(cols),
+                ClArg::U32(u32::from(has_res)),
+            ],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn launch_temporal_dwconv(
+        &mut self,
+        src: ClMem,
+        weight: ClMem,
+        bias: ClMem,
+        dst: ClMem,
+        plane: u32,
+        channels: u32,
+        frames: u32,
+        kernel_t: u32,
+    ) -> Result<(), Error> {
+        let k = self.ops.temporal_dwconv.raw;
+        let total = (frames as usize) * (plane as usize) * (channels as usize);
+        self.enqueue_ops(
+            k,
+            &[total.div_ceil(256) * 256],
+            &[256],
+            &[
+                ClArg::Mem(src),
+                ClArg::Mem(weight),
+                ClArg::Mem(bias),
+                ClArg::Mem(dst),
+                ClArg::U32(plane),
+                ClArg::U32(channels),
+                ClArg::U32(frames),
+                ClArg::U32(kernel_t),
+            ],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn launch_bilinear_resize_3d(
+        &mut self,
+        src: ClMem,
+        dst: ClMem,
+        t: u32,
+        h: u32,
+        w: u32,
+        c: u32,
+        out_h: u32,
+        out_w: u32,
+    ) -> Result<(), Error> {
+        let k = self.ops.bilinear_resize_3d.raw;
+        let total = (t as usize) * (out_h as usize) * (out_w as usize) * (c as usize);
+        self.enqueue_ops(
+            k,
+            &[total.div_ceil(256) * 256],
+            &[256],
+            &[
+                ClArg::Mem(src),
+                ClArg::Mem(dst),
+                ClArg::U32(t),
+                ClArg::U32(h),
+                ClArg::U32(w),
+                ClArg::U32(c),
+                ClArg::U32(out_h),
+                ClArg::U32(out_w),
+            ],
+        )
+    }
 }
 
 impl PackedBackend for OpenCl {
@@ -3006,5 +3296,21 @@ mod tests {
         assert!(!supports_dpas_sg16(true, 8)); // Alchemist Xe1 (Arc A380/A750/A770)
         assert!(!supports_dpas_sg16(true, 0)); // Unknown driver subgroup sizes
         assert!(!supports_dpas_sg16(false, 16)); // Non-XMX / iGPU
+    }
+
+    #[test]
+    fn activation_capture_prefix_filtering_preserves_default_and_supports_all_blocks() {
+        let mut cap = ActivationCapture::new("sha".into(), "prov".into());
+        cap.all_blocks = false;
+        assert!(cap.wants_prefix("blocks.0"));
+        assert!(cap.wants_prefix("blocks.49"));
+        assert!(!cap.wants_prefix("blocks.1"));
+        assert!(!cap.wants_prefix("token_refiner.blocks.0"));
+
+        cap.all_blocks = true;
+        assert!(cap.wants_prefix("blocks.0"));
+        assert!(cap.wants_prefix("blocks.1"));
+        assert!(cap.wants_prefix("blocks.49"));
+        assert!(!cap.wants_prefix("token_refiner.blocks.0"));
     }
 }

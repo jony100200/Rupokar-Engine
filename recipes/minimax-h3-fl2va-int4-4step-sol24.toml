@@ -56,3 +56,20 @@ vram_gb = 1.8
 ram_gb = 2.0
 label = "Supported"
 engine_args = ["--piflow-final-scale", "0.5", "--sparse-attn", "5.0", "--phase-host-cache"]
+
+# Same clip on a 4 GB laptop card (RTX 3050 Laptop, no monitor attached, so the 0.3 GB margin):
+# NVIDIA OpenCL, engine at 30faa64, weights read over the LAN. 512 x 288 x 124 frames with audio,
+# seed 77: total 1495.4 s (sampling 1357.1 s, text 54 s, Sol24 VAE 81.6 s), peak 1.8 GB VRAM
+# (engine cap 3482 MiB), free RAM fell from 8.4 GB to 5.1 GB.
+[[measured]]
+date = "2026-12-24"
+card = "RTX 3050 Laptop 4 GB"
+gpu_match = "RTX 3050 Laptop"
+backend = "opencl"
+engine = "rupokar-native 30faa64 (NVIDIA OpenCL DP4A + DMAD 4-Step LoRA + Pi-Flow + Sparse FA2 + Sol24)"
+budget_gb = 4
+warm_s = 1495.4
+vram_gb = 1.8
+ram_gb = 3.3
+label = "Supported"
+engine_args = ["--piflow-final-scale", "0.5", "--sparse-attn", "5.0", "--phase-host-cache"]

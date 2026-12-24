@@ -200,6 +200,22 @@ impl<'a> Model<'a> {
     pub fn h5_calls(&self) -> usize {
         self.h5_adapters.values().map(|adapter| adapter.calls()).sum()
     }
+    #[allow(clippy::type_complexity)]
+    pub fn take_adapters(
+        &mut self,
+    ) -> (
+        std::collections::BTreeMap<String, crate::h5_loader::Adapter>,
+        crate::lora::FfnBank,
+        crate::lora::GpuLoraStack,
+        Option<crate::h3_moe::Bank>,
+    ) {
+        (
+            std::mem::take(&mut self.h5_adapters),
+            std::mem::take(&mut self.lora_adapters),
+            std::mem::take(&mut self.gpu_lora),
+            self.moe_bank.take(),
+        )
+    }
     fn record_output(
         &mut self,
         res: Result<Output, Error>,

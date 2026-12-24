@@ -5,6 +5,15 @@ use crate::checkpoint::Error;
 use std::{collections::HashMap,fs::File,io::{Read,Seek,SeekFrom},sync::mpsc,thread,ops::Range,time::Instant};
 pub(crate) type Group=Vec<(String,u64,usize)>;
 pub(crate) struct Slab{bytes:Vec<u8>,spans:HashMap<String,Range<usize>>,pub reads:u64,pub read_bytes:u64,pub read_ns:u128}
+impl Slab{
+ pub(crate) fn get(&self,name:&str,off:usize,out:&mut[u8])->Result<bool,Error>{
+  let Some(r)=self.spans.get(name) else{return Ok(false)};
+  let end=off.checked_add(out.len()).ok_or(Error::Budget)?;
+  if end>r.len(){return Err(Error::Invalid("prefetch range"));}
+  out.copy_from_slice(&self.bytes[r.start+off..r.start+end]);Ok(true)
+ }
+ pub(crate) fn byte_len(&self)->usize{self.read_bytes as usize}
+}
 fn fill(file:&mut File,group:&Group,mut bytes:Vec<u8>,cap:usize)->Result<Slab,Error>{
  let total=group.iter().try_fold(0usize,|n,t|n.checked_add(t.2).ok_or(Error::Budget))?;
  if total>cap{return Err(Error::Budget);}
@@ -28,7 +37,7 @@ fn fill(file:&mut File,group:&Group,mut bytes:Vec<u8>,cap:usize)->Result<Slab,Er
 }
 pub(crate) struct Feeder{
  tx:Option<mpsc::SyncSender<(usize,Vec<u8>)>>,rx:mpsc::Receiver<Result<Slab,Error>>,
- worker:Option<thread::JoinHandle<()>>,active:Option<Slab>,spare:Option<Vec<u8>>,next:usize,count:usize,
+ worker:Option<thread::JoinHandle<()>>,active:Option<Slab>,spare:Option<Vec<u8>>,next:usize,count:usize,slot_max:usize,
 }
 impl Feeder{
  pub fn start(mut file:File,groups:Vec<Group>,cap:usize)->Result<Self,Error>{
@@ -48,24 +57,47 @@ impl Feeder{
     let failed=result.is_err();if results.send(result).is_err()||failed{break;}
    }
   })?;
-  let this=Self{tx:Some(tx),rx,worker:Some(worker),active:None,spare:Some(spare),next:0,count};
+  let this=Self{tx:Some(tx),rx,worker:Some(worker),active:None,spare:Some(spare),next:0,count,slot_max:max};
   this.tx.as_ref().unwrap().send((0,first)).map_err(|_|Error::Invalid("prefetch worker"))?;
   Ok(this)
  }
- pub fn advance(&mut self,i:usize)->Result<(u64,u64,u128),Error>{
+ pub fn active_read_bytes(&self)->usize{self.active.as_ref().map_or(0,Slab::byte_len)}
+ pub fn take_active(&mut self)->Option<Slab>{
+  let mut s=self.active.take()?;
+  let used=s.byte_len();
+  if used==0{return None;}
+  s.bytes.truncate(used);s.bytes.shrink_to_fit();
+  Some(s)
+ }
+ pub fn advance_with_retain(&mut self,i:usize,retain_prev:bool)->Result<(u64,u64,u128,Option<Slab>),Error>{
   if i!=self.next||i>=self.count{return Err(Error::Invalid("prefetch order"));}
-  let recycle=if let Some(s)=self.active.take(){s.bytes}else{self.spare.take().ok_or(Error::Missing)?};
+  let mut retained=None;
+  let recycle=if let Some(mut s)=self.active.take(){
+   let used=s.byte_len();
+   let need_more=self.next+1<self.count;
+   if retain_prev&&used>0{
+    if !need_more{
+     s.bytes.truncate(used);s.bytes.shrink_to_fit();retained=Some(s);Vec::new()
+    }else{
+     let mut fresh=Vec::new();
+     if fresh.try_reserve_exact(self.slot_max).is_ok(){
+      s.bytes.truncate(used);s.bytes.shrink_to_fit();retained=Some(s);fresh
+     }else{s.bytes}
+    }
+   }else{s.bytes}
+  }else{self.spare.take().ok_or(Error::Missing)?};
   let slab=self.rx.recv().map_err(|_|Error::Invalid("prefetch worker"))??;
   let stats=(slab.read_bytes,slab.reads,slab.read_ns);self.active=Some(slab);self.next+=1;
   if self.next<self.count{self.tx.as_ref().ok_or(Error::Missing)?.send((self.next,recycle)).map_err(|_|Error::Invalid("prefetch worker"))?;}
-  Ok(stats)
+  Ok((stats.0,stats.1,stats.2,retained))
+ }
+ #[cfg(test)]
+ pub fn advance(&mut self,i:usize)->Result<(u64,u64,u128),Error>{
+  let(b,n,t,_)=self.advance_with_retain(i,false)?;Ok((b,n,t))
  }
  pub fn get(&self,name:&str,off:usize,out:&mut[u8])->Result<bool,Error>{
   let Some(s)=&self.active else{return Ok(false)};
-  let Some(r)=s.spans.get(name) else{return Ok(false)};
-  let end=off.checked_add(out.len()).ok_or(Error::Budget)?;
-  if end>r.len(){return Err(Error::Invalid("prefetch range"));}
-  out.copy_from_slice(&s.bytes[r.start+off..r.start+end]);Ok(true)
+  s.get(name,off,out)
  }
 }
 impl Drop for Feeder{

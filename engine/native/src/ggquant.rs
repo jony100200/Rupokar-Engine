@@ -70,7 +70,277 @@ fn dot_q6(b: &[u8], x: &[f32]) -> f64 {
     }
     sum
 }
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn decode_q6_k_avx2(b: &[u8], d: f32, y: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let m15 = _mm256_set1_epi32(15);
+    let m3 = _mm256_set1_epi32(3);
+    let b32 = _mm256_set1_epi32(32);
+    for (k, out) in y.chunks_exact_mut(16).enumerate() {
+        let (scale, ls, hs, lo, hi) = q6_group(b, d, k);
+        let vscale = _mm256_set1_ps(scale);
+        let vls = _mm_cvtsi32_si128(ls as i32);
+        let vhs = _mm_cvtsi32_si128(hs as i32);
+        for chunk in 0..2 {
+            let l8 = _mm256_cvtepu8_epi32(unsafe { _mm_loadl_epi64(lo.as_ptr().add(chunk * 8).cast()) });
+            let h8 = _mm256_cvtepu8_epi32(unsafe { _mm_loadl_epi64(hi.as_ptr().add(chunk * 8).cast()) });
+            let ql = _mm256_and_si256(_mm256_srl_epi32(l8, vls), m15);
+            let qh = _mm256_slli_epi32(_mm256_and_si256(_mm256_srl_epi32(h8, vhs), m3), 4);
+            let q = _mm256_sub_epi32(_mm256_or_si256(ql, qh), b32);
+            let vf = _mm256_mul_ps(vscale, _mm256_cvtepi32_ps(q));
+            unsafe { _mm256_storeu_ps(out.as_mut_ptr().add(chunk * 8), vf) };
+        }
+    }
+}
+
+/// Decodes one 256-value `Q6_K` block using AVX2 when available; bit-identical to `q6_value`.
+fn decode_q6_k(b: &[u8], y: &mut [f32]) -> Result<(), Error> {
+    if b.len() != 210 || y.len() != 256 {
+        return Err(bad());
+    }
+    let d = half(&b[208..]);
+    if !d.is_finite() {
+        return Err(bad());
+    }
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: feature checked; slice lengths are validated above.
+        unsafe { decode_q6_k_avx2(b, d, y) };
+        return Ok(());
+    }
+    for (k, out) in y.chunks_exact_mut(16).enumerate() {
+        let (scale, ls, hs, lo, hi) = q6_group(b, d, k);
+        for ((o, &l), &h) in out.iter_mut().zip(lo).zip(hi) {
+            *o = q6_value(scale, ls, hs, l, h);
+        }
+    }
+    Ok(())
+}
+
+/// Computes `out[r * tokens + t] = dot_f32(&x[t * cols..(t + 1) * cols], &w[r * cols..(r + 1) * cols])`
+/// with bit-for-bit parity to `crate::simd::dot_f32`.
+fn dot_tile_f32(x: &[f32], cols: usize, tokens: usize, w: &[f32], rows: usize, out: &mut [f32]) {
+    debug_assert_eq!(x.len(), tokens * cols);
+    debug_assert_eq!(w.len(), rows * cols);
+    debug_assert_eq!(out.len(), rows * tokens);
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx512vl")
+        && std::arch::is_x86_feature_detected!("avx512f")
+        && std::arch::is_x86_feature_detected!("avx2")
+        && std::arch::is_x86_feature_detected!("fma")
+    {
+        // SAFETY: CPU features checked; index bounds match x, w, and out assertions above.
+        unsafe { dot_tile_f32_avx512vl(x, cols, tokens, w, rows, out) };
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+        // SAFETY: CPU features checked; index bounds match x, w, and out assertions above.
+        unsafe { dot_tile_f32_avx2(x, cols, tokens, w, rows, out) };
+        return;
+    }
+    for r in 0..rows {
+        let w_row = &w[r * cols..(r + 1) * cols];
+        let out_row = &mut out[r * tokens..(r + 1) * tokens];
+        for t in 0..tokens {
+            out_row[t] = crate::simd::dot_f32(&x[t * cols..(t + 1) * cols], w_row);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512vl,avx512f,avx2,fma")]
+unsafe fn dot_tile_4x6_avx512vl(
+    x_rows: [&[f32]; 6],
+    w_rows: [&[f32]; 4],
+    cols: usize,
+    out: &mut [f32],
+    tokens: usize,
+    t0: usize,
+) {
+    use std::arch::x86_64::*;
+    let n = cols / 8 * 8;
+    let mut acc = [[_mm256_setzero_ps(); 6]; 4];
+    for i in (0..n).step_by(8) {
+        let vx0 = unsafe { _mm256_loadu_ps(x_rows[0].as_ptr().add(i)) };
+        let vx1 = unsafe { _mm256_loadu_ps(x_rows[1].as_ptr().add(i)) };
+        let vx2 = unsafe { _mm256_loadu_ps(x_rows[2].as_ptr().add(i)) };
+        let vx3 = unsafe { _mm256_loadu_ps(x_rows[3].as_ptr().add(i)) };
+        let vx4 = unsafe { _mm256_loadu_ps(x_rows[4].as_ptr().add(i)) };
+        let vx5 = unsafe { _mm256_loadu_ps(x_rows[5].as_ptr().add(i)) };
+        for r in 0..4 {
+            let vw = unsafe { _mm256_loadu_ps(w_rows[r].as_ptr().add(i)) };
+            acc[r][0] = _mm256_fmadd_ps(vx0, vw, acc[r][0]);
+            acc[r][1] = _mm256_fmadd_ps(vx1, vw, acc[r][1]);
+            acc[r][2] = _mm256_fmadd_ps(vx2, vw, acc[r][2]);
+            acc[r][3] = _mm256_fmadd_ps(vx3, vw, acc[r][3]);
+            acc[r][4] = _mm256_fmadd_ps(vx4, vw, acc[r][4]);
+            acc[r][5] = _mm256_fmadd_ps(vx5, vw, acc[r][5]);
+        }
+    }
+    for r in 0..4 {
+        for dt in 0..6 {
+            let mut lanes = [0f32; 8];
+            unsafe { _mm256_storeu_ps(lanes.as_mut_ptr(), acc[r][dt]) };
+            let mut sum = lanes.into_iter().sum::<f32>();
+            for (&xv, &wv) in x_rows[dt][n..].iter().zip(&w_rows[r][n..]) {
+                sum = xv.mul_add(wv, sum);
+            }
+            out[r * tokens + (t0 + dt)] = sum;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_tile_4x3_avx2(
+    x_rows: [&[f32]; 3],
+    w_rows: [&[f32]; 4],
+    cols: usize,
+    out: &mut [f32],
+    tokens: usize,
+    t0: usize,
+) {
+    use std::arch::x86_64::*;
+    let n = cols / 8 * 8;
+    let mut acc = [[_mm256_setzero_ps(); 3]; 4];
+    for i in (0..n).step_by(8) {
+        let vx0 = unsafe { _mm256_loadu_ps(x_rows[0].as_ptr().add(i)) };
+        let vx1 = unsafe { _mm256_loadu_ps(x_rows[1].as_ptr().add(i)) };
+        let vx2 = unsafe { _mm256_loadu_ps(x_rows[2].as_ptr().add(i)) };
+        for r in 0..4 {
+            let vw = unsafe { _mm256_loadu_ps(w_rows[r].as_ptr().add(i)) };
+            acc[r][0] = _mm256_fmadd_ps(vx0, vw, acc[r][0]);
+            acc[r][1] = _mm256_fmadd_ps(vx1, vw, acc[r][1]);
+            acc[r][2] = _mm256_fmadd_ps(vx2, vw, acc[r][2]);
+        }
+    }
+    for r in 0..4 {
+        for dt in 0..3 {
+            let mut lanes = [0f32; 8];
+            unsafe { _mm256_storeu_ps(lanes.as_mut_ptr(), acc[r][dt]) };
+            let mut sum = lanes.into_iter().sum::<f32>();
+            for (&xv, &wv) in x_rows[dt][n..].iter().zip(&w_rows[r][n..]) {
+                sum = xv.mul_add(wv, sum);
+            }
+            out[r * tokens + (t0 + dt)] = sum;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512vl,avx512f,avx2,fma")]
+unsafe fn dot_tile_f32_avx512vl(
+    x: &[f32],
+    cols: usize,
+    tokens: usize,
+    w: &[f32],
+    rows: usize,
+    out: &mut [f32],
+) {
+    let mut r = 0;
+    while r + 4 <= rows {
+        let w_rows = [
+            &w[r * cols..(r + 1) * cols],
+            &w[(r + 1) * cols..(r + 2) * cols],
+            &w[(r + 2) * cols..(r + 3) * cols],
+            &w[(r + 3) * cols..(r + 4) * cols],
+        ];
+        let out_tile = &mut out[r * tokens..(r + 4) * tokens];
+        let mut t = 0;
+        while t + 6 <= tokens {
+            let x_rows = [
+                &x[t * cols..(t + 1) * cols],
+                &x[(t + 1) * cols..(t + 2) * cols],
+                &x[(t + 2) * cols..(t + 3) * cols],
+                &x[(t + 3) * cols..(t + 4) * cols],
+                &x[(t + 4) * cols..(t + 5) * cols],
+                &x[(t + 5) * cols..(t + 6) * cols],
+            ];
+            unsafe { dot_tile_4x6_avx512vl(x_rows, w_rows, cols, out_tile, tokens, t) };
+            t += 6;
+        }
+        while t + 3 <= tokens {
+            let x_rows = [
+                &x[t * cols..(t + 1) * cols],
+                &x[(t + 1) * cols..(t + 2) * cols],
+                &x[(t + 2) * cols..(t + 3) * cols],
+            ];
+            unsafe { dot_tile_4x3_avx2(x_rows, w_rows, cols, out_tile, tokens, t) };
+            t += 3;
+        }
+        while t < tokens {
+            let got = crate::simd::dot4_f32(&x[t * cols..(t + 1) * cols], w_rows);
+            for dr in 0..4 {
+                out_tile[dr * tokens + t] = got[dr];
+            }
+            t += 1;
+        }
+        r += 4;
+    }
+    while r < rows {
+        let w_row = &w[r * cols..(r + 1) * cols];
+        let out_row = &mut out[r * tokens..(r + 1) * tokens];
+        for t in 0..tokens {
+            out_row[t] = crate::simd::dot_f32(&x[t * cols..(t + 1) * cols], w_row);
+        }
+        r += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_tile_f32_avx2(
+    x: &[f32],
+    cols: usize,
+    tokens: usize,
+    w: &[f32],
+    rows: usize,
+    out: &mut [f32],
+) {
+    let mut r = 0;
+    while r + 4 <= rows {
+        let w_rows = [
+            &w[r * cols..(r + 1) * cols],
+            &w[(r + 1) * cols..(r + 2) * cols],
+            &w[(r + 2) * cols..(r + 3) * cols],
+            &w[(r + 3) * cols..(r + 4) * cols],
+        ];
+        let out_tile = &mut out[r * tokens..(r + 4) * tokens];
+        let mut t = 0;
+        while t + 3 <= tokens {
+            let x_rows = [
+                &x[t * cols..(t + 1) * cols],
+                &x[(t + 1) * cols..(t + 2) * cols],
+                &x[(t + 2) * cols..(t + 3) * cols],
+            ];
+            unsafe { dot_tile_4x3_avx2(x_rows, w_rows, cols, out_tile, tokens, t) };
+            t += 3;
+        }
+        while t < tokens {
+            let got = crate::simd::dot4_f32(&x[t * cols..(t + 1) * cols], w_rows);
+            for dr in 0..4 {
+                out_tile[dr * tokens + t] = got[dr];
+            }
+            t += 1;
+        }
+        r += 4;
+    }
+    while r < rows {
+        let w_row = &w[r * cols..(r + 1) * cols];
+        let out_row = &mut out[r * tokens..(r + 1) * tokens];
+        for t in 0..tokens {
+            out_row[t] = crate::simd::dot_f32(&x[t * cols..(t + 1) * cols], w_row);
+        }
+        r += 1;
+    }
+}
+
 pub fn decode(kind: u32, b: &[u8], y: &mut [f32]) -> Result<(), Error> {
+    if kind == 14 {
+        return decode_q6_k(b, y);
+    }
     let (n, size) = block_geometry(kind).ok_or(Error::Unsupported)?;
     if b.len() != size as usize || y.len() != n as usize {
         return Err(bad());
@@ -87,15 +357,6 @@ pub fn decode(kind: u32, b: &[u8], y: &mut [f32]) -> Result<(), Error> {
         }
         12 => decode_k::<false>(b, y),
         13 => decode_k::<true>(b, y),
-        14 => {
-            let d = half(&b[208..]);
-            for (k, out) in y.chunks_exact_mut(16).enumerate() {
-                let (scale, ls, hs, lo, hi) = q6_group(b, d, k);
-                for ((o, &l), &h) in out.iter_mut().zip(lo).zip(hi) {
-                    *o = q6_value(scale, ls, hs, l, h);
-                }
-            }
-        }
         _ => return Err(Error::Unsupported),
     }
     if y.iter().any(|x| !x.is_finite()) {
@@ -279,25 +540,42 @@ pub fn project_batch(
                 let r_raw = &raw_slice[r_start * row_bytes..(r_start + r_cnt) * row_bytes];
                 let failed_ref = &failed;
                 scope.spawn(move || {
-                    let mut w_row = vec![0f32; cols];
-                    for r in 0..r_cnt {
-                        let src = &r_raw[r * row_bytes..(r + 1) * row_bytes];
-                        for (blk, dst) in src.chunks_exact(s).zip(w_row.chunks_exact_mut(n)) {
-                            if decode(kind, blk, dst).is_err() {
+                    let mut w_tile = vec![0f32; 4 * cols];
+                    let mut r = 0;
+                    while r < r_cnt {
+                        let nr = (r_cnt - r).min(4);
+                        for dr in 0..nr {
+                            let row_idx = r + dr;
+                            let src = &r_raw[row_idx * row_bytes..(row_idx + 1) * row_bytes];
+                            let w_row = &mut w_tile[dr * cols..(dr + 1) * cols];
+                            for (blk, dst) in src.chunks_exact(s).zip(w_row.chunks_exact_mut(n)) {
+                                let res = if kind == 14 {
+                                    decode_q6_k(blk, dst)
+                                } else {
+                                    decode(kind, blk, dst)
+                                };
+                                if res.is_err() {
+                                    failed_ref.store(true, std::sync::atomic::Ordering::Relaxed);
+                                    return;
+                                }
+                            }
+                        }
+                        let dst_tile = &mut out_chunk[r * tokens..(r + nr) * tokens];
+                        dot_tile_f32(x, cols, tokens, &w_tile[..nr * cols], nr, dst_tile);
+                        for dr in 0..nr {
+                            let b = bias.map_or(0.0f32, |bv| bv[base + r_start + r + dr]);
+                            let dst_row = &mut dst_tile[dr * tokens..(dr + 1) * tokens];
+                            if b != 0.0 {
+                                for v in dst_row.iter_mut() {
+                                    *v += b;
+                                }
+                            }
+                            if dst_row.iter().any(|v| !v.is_finite()) {
                                 failed_ref.store(true, std::sync::atomic::Ordering::Relaxed);
                                 return;
                             }
                         }
-                        let b = bias.map_or(0.0f32, |bv| bv[base + r_start + r]);
-                        let dst_row = &mut out_chunk[r * tokens..(r + 1) * tokens];
-                        for tok in 0..tokens {
-                            let v = crate::simd::dot_f32(&x[tok * cols..(tok + 1) * cols], &w_row) + b;
-                            if !v.is_finite() {
-                                failed_ref.store(true, std::sync::atomic::Ordering::Relaxed);
-                                return;
-                            }
-                            dst_row[tok] = v;
-                        }
+                        r += nr;
                     }
                 });
             }
@@ -305,12 +583,33 @@ pub fn project_batch(
         if failed.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(bad());
         }
-        for r in 0..m {
-            let out_col = base + r;
-            let src_row = &tile_out[r * tokens..(r + 1) * tokens];
-            for tok in 0..tokens {
-                out[tok * rows + out_col] = src_row[tok];
+        // Cache-blocked 8x8 transpose with sequential writes into row-major [tokens, rows].
+        let mut tok = 0;
+        while tok + 8 <= tokens {
+            let mut r = 0;
+            while r + 8 <= m {
+                for dt in 0..8 {
+                    let dst = &mut out[(tok + dt) * rows + base + r..(tok + dt) * rows + base + r + 8];
+                    for dr in 0..8 {
+                        dst[dr] = tile_out[(r + dr) * tokens + tok + dt];
+                    }
+                }
+                r += 8;
             }
+            for dt in 0..8 {
+                let dst = &mut out[(tok + dt) * rows + base + r..(tok + dt) * rows + base + m];
+                for dr in 0..(m - r) {
+                    dst[dr] = tile_out[(r + dr) * tokens + tok + dt];
+                }
+            }
+            tok += 8;
+        }
+        while tok < tokens {
+            let dst = &mut out[tok * rows + base..tok * rows + base + m];
+            for r in 0..m {
+                dst[r] = tile_out[r * tokens + tok];
+            }
+            tok += 1;
         }
     }
     Ok(())
@@ -501,5 +800,36 @@ mod tests {
             }
         }
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn dot_tile_matches_dot_bitwise() {
+        for &cols in &[0usize, 1, 7, 8, 9, 64, 256, 1029] {
+            for &rows in &[1usize, 2, 3, 4, 5, 7, 8] {
+                for &tokens in &[1usize, 2, 3, 5, 6, 7, 13] {
+                    let x: Vec<f32> = (0..tokens * cols)
+                        .map(|i| (((i * 19 + 3) % 53) as f32 - 26.0) * 0.05)
+                        .collect();
+                    let w: Vec<f32> = (0..rows * cols)
+                        .map(|i| (((i * 31 + 7) % 47) as f32 - 23.0) * 0.04)
+                        .collect();
+                    let mut out = vec![0f32; rows * tokens];
+                    dot_tile_f32(&x, cols, tokens, &w, rows, &mut out);
+                    for r in 0..rows {
+                        for t in 0..tokens {
+                            let exp = crate::simd::dot_f32(
+                                &x[t * cols..(t + 1) * cols],
+                                &w[r * cols..(r + 1) * cols],
+                            );
+                            assert_eq!(
+                                out[r * tokens + t].to_bits(),
+                                exp.to_bits(),
+                                "cols={cols} rows={rows} tokens={tokens} r={r} t={t}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }

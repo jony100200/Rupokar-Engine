@@ -103,6 +103,10 @@ pub struct Measured {
     /// Engine options this setting was measured with, passed unchanged (e.g. `["--mmap"]`).
     #[serde(default)]
     pub engine_args: Vec<String>,
+    /// Environment the engine was measured with (e.g. `{ SD_DISABLE_OS_VRAM_PROBE = "1" }`).
+    /// A variable already set by the user wins.
+    #[serde(default)]
+    pub engine_env: BTreeMap<String, String>,
 }
 
 impl Measured {
